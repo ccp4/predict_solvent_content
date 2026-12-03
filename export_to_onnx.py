@@ -13,14 +13,16 @@ import torch
 
 from dl_common import NUM_DL_METADATA
 from patterson import DEFAULT_GRID_SIZE
+from patterson_slices import NUM_PATTERSON_SLICES
+from slicesolv import MultiSlice2DNet
 from usolv import ResidualUNetSE3D
 from vitsolv import ViTVNet, get_3DReg_config
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Export PyTorch 3D Patterson + metadata model to ONNX.")
+    parser = argparse.ArgumentParser(description="Export PyTorch 3D/2D-Slice Patterson + metadata model to ONNX.")
     parser.add_argument("model_path", help="Path to trained PyTorch checkpoint (.pt or state_dict).")
-    parser.add_argument("model_type", nargs="?", choices=("unet", "vitvnet"), default=None)
+    parser.add_argument("model_type", nargs="?", choices=("unet", "vitvnet", "slicesolv"), default=None)
     parser.add_argument("--grid-size", type=int, default=None)
     parser.add_argument("--output", default=None, help="Output ONNX file path (default: <model_type>_model.onnx).")
     parser.add_argument("--opset", type=int, default=17)
@@ -39,22 +41,30 @@ def main() -> None:
         model_type = args.model_type or "unet"
         grid_n = args.grid_size or DEFAULT_GRID_SIZE[0]
 
-    img_size = (grid_n, grid_n, grid_n)
-    if model_type == "vitvnet":
+    if model_type == "slicesolv":
+        model = MultiSlice2DNet()
+        dummy_vol = torch.randn(1, NUM_PATTERSON_SLICES, grid_n, grid_n, device=device)
+        shape_desc = (NUM_PATTERSON_SLICES, grid_n, grid_n)
+    elif model_type == "vitvnet":
+        img_size = (grid_n, grid_n, grid_n)
         config = get_3DReg_config(grid_size=grid_n)
         model = ViTVNet(config=config, img_size=img_size)
+        dummy_vol = torch.randn(1, 1, *img_size, device=device)
+        shape_desc = img_size
     else:
+        img_size = (grid_n, grid_n, grid_n)
         model = ResidualUNetSE3D(
             in_channels=1,
             f_maps=[16, 32, 64, 128, 256],
         )
+        dummy_vol = torch.randn(1, 1, *img_size, device=device)
+        shape_desc = img_size
 
     clean_state = {k.removeprefix("module."): v for k, v in state_dict.items()}
     model.load_state_dict(clean_state)
     model = model.to(device)
     model.eval()
 
-    dummy_vol = torch.randn(1, 1, *img_size, device=device)
     dummy_meta = torch.zeros(1, NUM_DL_METADATA, device=device)
     out_name = args.output or f"{model_type}_model.onnx"
     onnx_model_path = out_name if os.path.isabs(out_name) else os.path.join(os.getcwd(), out_name)
@@ -73,7 +83,7 @@ def main() -> None:
             "output": {0: "batch_size"},
         },
     )
-    print(f"Exported {model_type} ONNX model (grid={img_size}) to {onnx_model_path}")
+    print(f"Exported {model_type} ONNX model (shape={shape_desc}) to {onnx_model_path}")
 
 
 if __name__ == "__main__":

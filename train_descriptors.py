@@ -31,6 +31,7 @@ from sklearn.inspection import permutation_importance
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.pipeline import make_pipeline
 
+from build_dataset import family_weights
 from generate_descriptors import (
     DESCRIPTOR_COLUMNS,
     DIFFRACTION_METADATA_COLUMNS,
@@ -246,6 +247,18 @@ def align_split_features(
     return names, np.vstack(X_rows), np.asarray(y_vals, dtype=np.float64)
 
 
+def binned_gaussian_kde(y: np.ndarray, bandwidth: float, n_bins: int = 4096) -> np.ndarray:
+    """O(N) histogram-convolution equivalent of `mean_j exp(-0.5 ((y_i - y_j) / bw)^2)`."""
+    lo, hi = float(y.min()) - 5 * bandwidth, float(y.max()) + 5 * bandwidth
+    counts, edges = np.histogram(y, bins=n_bins, range=(lo, hi))
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    dx = edges[1] - edges[0]
+    half = int(math.ceil(5 * bandwidth / dx))
+    kernel = np.exp(-0.5 * ((np.arange(-half, half + 1) * dx) / bandwidth) ** 2)
+    grid = np.convolve(counts.astype(np.float64), kernel, mode="same") / y.size
+    return np.interp(y, centers, grid)
+
+
 def compute_sample_weights(
     y_pct: np.ndarray,
     mode: str = "inverse_density",
@@ -264,8 +277,7 @@ def compute_sample_weights(
         w = 1.0 + tail_weight * np.abs((y_pct / 100.0) - 0.5)
         return w / np.mean(w)
 
-    diffs = (y_pct[:, None] - y_pct[None, :]) / max(0.5, bandwidth_pct)
-    kde = np.mean(np.exp(-0.5 * diffs**2), axis=1)
+    kde = binned_gaussian_kde(np.asarray(y_pct, dtype=np.float64), max(0.5, bandwidth_pct))
     inv_sqrt = 1.0 / np.sqrt(np.maximum(kde, 1e-6))
     inv_sqrt /= np.mean(inv_sqrt)
     return np.clip(inv_sqrt, 0.5, 6.0)
@@ -463,6 +475,11 @@ def main() -> None:
         default="inverse_density",
         help="Training sample weighting scheme for low/high solvent tails (default: inverse_density).",
     )
+    parser.add_argument(
+        "--family-weights", type=Path, default=None,
+        help="manifest.tsv from build_dataset.py: down-weight entries by 1/n_family**power.",
+    )
+    parser.add_argument("--family-weight-power", type=float, default=0.5)
     parser.add_argument("--loss-weight", type=float, default=8.0)
     parser.add_argument("--output-model", type=Path, default=Path("descriptor_model.joblib"))
     parser.add_argument("--predictions-out", type=Path, default=Path("descriptor_validation_predictions.txt"))
@@ -477,7 +494,7 @@ def main() -> None:
     all_feat_names, desc_map = load_descriptor_table(args.descriptors)
     all_feat_names, desc_map = backfill_from_map_metadata(all_feat_names, desc_map, args.map_metadata)
 
-    _, X_train_full, y_train = align_split_features(load_split_targets(args.training_file), desc_map)
+    train_names, X_train_full, y_train = align_split_features(load_split_targets(args.training_file), desc_map)
     val_names, X_val_full, y_val = align_split_features(load_split_targets(args.validation_file), desc_map)
 
     feat_names, keep_idx = select_feature_subset(all_feat_names, X_train_full, args.feature_set)
@@ -492,6 +509,12 @@ def main() -> None:
     sample_weights = compute_sample_weights(
         y_train, mode=args.sample_weighting, tail_weight=args.loss_weight
     )
+    if args.family_weights is not None:
+        fam_w = np.asarray(family_weights(train_names, args.family_weights, args.family_weight_power))
+        sample_weights = fam_w if sample_weights is None else sample_weights * fam_w
+        sample_weights = sample_weights / np.mean(sample_weights)
+        print(f"Family down-weighting (power={args.family_weight_power}): "
+              f"weight range [{sample_weights.min():.3f}, {sample_weights.max():.3f}]")
 
     # Print feature-family ablation when both Patterson & informative diffraction metadata are present
     if args.feature_set == "all":

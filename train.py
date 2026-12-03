@@ -30,9 +30,11 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
+from build_dataset import family_weights
 from dl_common import load_dl_metadata_tsv
 from get_data import MapDataset
 from patterson import DEFAULT_GRID_SIZE
+from slicesolv import MultiSlice2DNet
 from usolv import ResidualUNetSE3D
 from vitsolv import ViTVNet, get_3DReg_config
 
@@ -81,6 +83,23 @@ class WeightedHuberLoss(nn.Module):
         return torch.mean(base * tail_factor)
 
 
+def binned_gaussian_kde(y: np.ndarray, bandwidth: float, n_bins: int = 4096) -> np.ndarray:
+    """
+    `mean_j exp(-0.5 ((y_i - y_j) / bw)^2)` evaluated in O(N) via a histogram
+    convolved with the Gaussian kernel (the exact pairwise form needs N^2 memory,
+    ~30 GB at 60k entries).  Bin width is << bandwidth, so the error is negligible.
+    """
+    lo, hi = float(y.min()) - 5 * bandwidth, float(y.max()) + 5 * bandwidth
+    counts, edges = np.histogram(y, bins=n_bins, range=(lo, hi))
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    dx = edges[1] - edges[0]
+    half = int(math.ceil(5 * bandwidth / dx))
+    offsets = np.arange(-half, half + 1) * dx
+    kernel = np.exp(-0.5 * (offsets / bandwidth) ** 2)
+    grid = np.convolve(counts.astype(np.float64), kernel, mode="same") / y.size
+    return np.interp(y, centers, grid)
+
+
 def compute_lds_weights(targets_01: np.ndarray, bandwidth: float = 0.04) -> np.ndarray:
     """
     Compute Inverse Label-Density Smoothing weights `1 / sqrt(KDE(y))` over
@@ -89,8 +108,7 @@ def compute_lds_weights(targets_01: np.ndarray, bandwidth: float = 0.04) -> np.n
     y = targets_01.ravel().astype(np.float64)
     if y.size < 4:
         return np.ones_like(y, dtype=np.float32)
-    diffs = (y[:, None] - y[None, :]) / max(0.005, bandwidth)
-    kde = np.mean(np.exp(-0.5 * diffs * diffs), axis=1)
+    kde = binned_gaussian_kde(y, max(0.005, bandwidth))
     w = 1.0 / np.sqrt(np.maximum(kde, 1e-6))
     w /= np.mean(w)
     return np.clip(w, 0.5, 6.0).astype(np.float32)
@@ -163,7 +181,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train 3D Patterson + metadata solvent content models.")
     parser.add_argument("training_file", help="Path to training split file (name solvent_pct npy_path).")
     parser.add_argument("validation_file", help="Path to validation split file.")
-    parser.add_argument("model_type", choices=("unet", "vitvnet"), help="Model architecture.")
+    parser.add_argument("model_type", choices=("unet", "vitvnet", "slicesolv"), help="Model architecture.")
     parser.add_argument(
         "--map-metadata",
         type=Path,
@@ -183,6 +201,11 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=default_workers)
     parser.add_argument("--no-augment", action="store_true", help="Disable 3D cube-symmetry training augmentations.")
     parser.add_argument("--no-amp", action="store_true", help="Disable CUDA automatic mixed precision.")
+    parser.add_argument(
+        "--family-weights", type=Path, default=None,
+        help="manifest.tsv from build_dataset.py: down-weight entries by 1/n_family**power.",
+    )
+    parser.add_argument("--family-weight-power", type=float, default=0.5)
     parser.add_argument("--resume", type=str, default=None, help="Checkpoint path to resume from.")
     parser.add_argument("--epoch-start", type=int, default=0, help="Starting epoch index when resuming.")
     args = parser.parse_args()
@@ -214,9 +237,15 @@ def main() -> None:
 
     meta_tsv = args.map_metadata
     if meta_tsv is None:
-        default_meta = Path(abs_path) / "map_metadata.tsv"
-        if default_meta.is_file():
-            meta_tsv = default_meta
+        for cand_name in (
+            ("slice_metadata.tsv", "map_metadata.tsv")
+            if args.model_type == "slicesolv"
+            else ("map_metadata.tsv", "slice_metadata.tsv")
+        ):
+            cand_meta = Path(abs_path) / cand_name
+            if cand_meta.is_file():
+                meta_tsv = cand_meta
+                break
     metadata_map = load_dl_metadata_tsv(meta_tsv)
 
     if is_main:
@@ -236,6 +265,15 @@ def main() -> None:
     ) = get_training_data(training_input_file_path, validation_input_file_path)
 
     lds_weights = compute_lds_weights(training_output)
+    if args.family_weights is not None:
+        fam_w = np.asarray(family_weights(training_names, args.family_weights, args.family_weight_power), dtype=np.float32)
+        lds_weights = lds_weights * fam_w
+        lds_weights = (lds_weights / np.mean(lds_weights)).astype(np.float32)
+        if is_main:
+            print(
+                f"Family down-weighting (power={args.family_weight_power}): "
+                f"weight range [{lds_weights.min():.3f}, {lds_weights.max():.3f}]"
+            )
     training_data = MapDataset(
         training_input,
         training_output,
@@ -261,6 +299,8 @@ def main() -> None:
     if args.model_type == "vitvnet":
         config = get_3DReg_config(grid_size=args.grid_size)
         base_model: nn.Module = ViTVNet(config=config, img_size=img_size)
+    elif args.model_type == "slicesolv":
+        base_model = MultiSlice2DNet()
     else:
         base_model = ResidualUNetSE3D(
             in_channels=1,

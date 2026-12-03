@@ -29,6 +29,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.pipeline import make_pipeline
 
+from build_dataset import connected_components, find_hub_clusters
 from getsolv import matthews_probabilities
 
 
@@ -84,13 +85,16 @@ def cluster_by_sequence_identity(
     pdb_codes: Sequence[str],
     fasta_path: Path,
     min_seq_id: float = 0.30,
+    hub_min_partners: int = 10,
 ) -> Dict[str, str]:
     """
     Group PDB codes into connected components sharing any polymer chain with
     >= `min_seq_id` sequence identity.
 
-    Uses `mmseqs easy-cluster` automatically if installed on PATH (for 100k+ PDB scale),
-    otherwise uses a k-mer prefiltered C++ BLOSUM62 global/semi-global alignment via Gemmi.
+    Uses `mmseqs easy-cluster` automatically if installed on PATH (for 100k+ PDB scale);
+    on that path, "hub" clusters co-occurring with >= `hub_min_partners` other
+    clusters (antibodies, ubiquitin, beta2m, ...) are not used to link entries.
+    Otherwise uses a k-mer prefiltered C++ BLOSUM62 global/semi-global alignment via Gemmi.
     """
     uf = _UnionFind(pdb_codes)
     valid_set = set(pdb_codes)
@@ -118,15 +122,20 @@ def cluster_by_sequence_identity(
             ]
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             tsv_file = f"{out_prefix}_cluster.tsv"
+            clusters_of: Dict[str, Set[str]] = defaultdict(set)
             with open(tsv_file, "r", encoding="utf-8") as f:
                 for line in f:
                     parts = line.strip().split("\t")
                     if len(parts) >= 2:
-                        p1 = parts[0].split("_")[0].lower()
-                        p2 = parts[1].split("_")[0].lower()
-                        if p1 in valid_set and p2 in valid_set:
-                            uf.union(p1, p2)
-        return {code: uf.find(code) for code in pdb_codes}
+                        member_pdb = parts[1].split("_")[0].lower()
+                        if member_pdb in valid_set:
+                            clusters_of[member_pdb].add(parts[0])
+        composition = {code: tuple(sorted(cl)) for code, cl in clusters_of.items()}
+        hubs = find_hub_clusters(composition.values(), hub_min_partners)
+        if hubs:
+            print(f"Ignoring {len(hubs)} hub sequence clusters (>= {hub_min_partners} partners) for linking.")
+        comp_id = connected_components(composition.values(), hubs)
+        return {code: (comp_id[composition[code]] if code in composition else code) for code in pdb_codes}
 
     # Built-in Gemmi BLOSUM62 C++ alignment with k-mer candidate prefiltering
     seqs_by_pdb = _read_fasta_by_pdb(fasta_path)
@@ -407,6 +416,18 @@ def _load_map_metadata(meta_path: Optional[Path]) -> Tuple[Optional[Dict[str, Di
     return meta_dict, npy_paths
 
 
+def _load_groups(groups_path: Path, pdb_codes: Sequence[str]) -> Dict[str, str]:
+    """Read pdb_code -> component from a TSV; codes not listed become singleton groups."""
+    groups: Dict[str, str] = {}
+    with open(groups_path, "r", encoding="utf-8") as f:
+        for row in csv.DictReader(f, delimiter="\t"):
+            groups[row["pdb_code"].strip().lower()] = row["component"].strip()
+    missing = [c for c in pdb_codes if c not in groups]
+    if missing:
+        print(f"Warning: {len(missing)} entries not in {groups_path}; treated as singleton groups.")
+    return {c: groups.get(c, f"single:{c}") for c in pdb_codes}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Create <30% sequence-identity clustered splits and run Priority 1 baselines."
@@ -416,6 +437,15 @@ def main() -> None:
     parser.add_argument("--map-metadata", type=Path, default=None, help="Optional map_metadata.tsv from generate_maps.py.")
     parser.add_argument("--map-dir", type=Path, default=None, help="Optional directory containing <pdb_code>.npy files.")
     parser.add_argument("--min-seq-id", type=float, default=0.30, help="Sequence identity clustering cutoff (default: 0.30).")
+    parser.add_argument(
+        "--groups", type=Path, default=None,
+        help="TSV with pdb_code and component columns (e.g. manifest.tsv from build_dataset.py); "
+             "used as split groups instead of re-clustering --fasta.",
+    )
+    parser.add_argument(
+        "--hub-min-partners", type=int, default=10,
+        help="mmseqs path: clusters co-occurring with >= this many other clusters do not link entries (0 = off).",
+    )
     parser.add_argument("--val-frac", type=float, default=0.10)
     parser.add_argument("--test-frac", type=float, default=0.10)
     parser.add_argument("--seed", type=int, default=42)
@@ -433,8 +463,13 @@ def main() -> None:
                 npy_by_code[c] = str(cand.resolve())
 
     pdb_codes = [r["pdb_code"] for r in records]
-    print(f"Clustering {len(pdb_codes)} curated structures at <{args.min_seq_id * 100:.0f}% sequence identity...")
-    cluster_map = cluster_by_sequence_identity(pdb_codes, args.fasta, min_seq_id=args.min_seq_id)
+    if args.groups is not None:
+        cluster_map = _load_groups(args.groups, pdb_codes)
+    else:
+        print(f"Clustering {len(pdb_codes)} curated structures at <{args.min_seq_id * 100:.0f}% sequence identity...")
+        cluster_map = cluster_by_sequence_identity(
+            pdb_codes, args.fasta, min_seq_id=args.min_seq_id, hub_min_partners=args.hub_min_partners
+        )
     n_clusters = len(set(cluster_map.values()))
     print(f"Formed {n_clusters} non-homologous sequence clusters from {len(pdb_codes)} entries.")
 

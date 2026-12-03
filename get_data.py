@@ -33,6 +33,29 @@ def augment_patterson_3d(arr: np.ndarray, rng: Optional[np.random.Generator] = N
     return np.ascontiguousarray(out)
 
 
+def augment_slices_2d(slices: np.ndarray, rng: Optional[np.random.Generator] = None) -> np.ndarray:
+    """
+    Apply within-family view permutations (0..5, 6..8, 9..11) and origin-preserving
+    2D dihedral D_4 symmetries (transpose + flips with +1 even-grid roll) to a
+    `(12, S, S)` Patterson slice stack.
+    """
+    g = rng if rng is not None else np.random.default_rng()
+    idx = np.concatenate([
+        g.permutation(6),
+        6 + g.permutation(3),
+        9 + g.permutation(3),
+    ])
+    out = slices[idx]
+    if int(g.integers(0, 2)):
+        out = np.transpose(out, (0, 2, 1))
+    for axis in (1, 2):
+        if int(g.integers(0, 2)):
+            out = np.flip(out, axis=axis)
+            if out.shape[axis] % 2 == 0:
+                out = np.roll(out, shift=1, axis=axis)
+    return np.ascontiguousarray(out)
+
+
 class MapDataset(Dataset):
     """
     Dataset for loading 3D Patterson map .npy files (float16 or float32),
@@ -75,9 +98,10 @@ class MapDataset(Dataset):
 
     def __getitem__(self, idx: int):
         p_map = np.load(self.file_paths[idx]).astype(np.float32, copy=False)
+        is_slice_stack = (p_map.ndim == 3 and p_map.shape[0] == 12 and p_map.shape[1] != 12)
         if self.augment:
-            p_map = augment_patterson_3d(p_map)
-        vol = np.expand_dims(p_map, axis=0)
+            p_map = augment_slices_2d(p_map) if is_slice_stack else augment_patterson_3d(p_map)
+        vol = p_map if is_slice_stack else np.expand_dims(p_map, axis=0)
         sc = self.solvent_content[idx]
         name = self.names[idx]
         if self.return_extra:

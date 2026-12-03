@@ -30,6 +30,11 @@ from patterson import (
     DEFAULT_ORIGIN_MASK_RADIUS,
     compute_patterson_from_file,
 )
+from patterson_slices import (
+    DEFAULT_SLICE_SIZE,
+    NUM_PATTERSON_SLICES,
+    compute_patterson_slices_from_file,
+)
 
 
 def _expand_input_list(file_path: str) -> List[str]:
@@ -67,6 +72,35 @@ def parse_input_with_metadata(
         )
         meta_vec = patterson_result_to_metadata_vec(res, d_min_hint=d_min_hint).reshape(1, -1)
         yield item_path.name, vol_tensor, meta_vec
+
+
+def parse_slices_with_metadata(
+    file_path: str,
+    slice_size: int = DEFAULT_SLICE_SIZE,
+    grid_spacing: float = DEFAULT_GRID_SPACING,
+    d_min: Optional[float] = DEFAULT_D_MIN,
+    origin_mask_radius: float = DEFAULT_ORIGIN_MASK_RADIUS,
+    d_min_hint: Optional[float] = None,
+) -> Generator[Tuple[str, np.ndarray, np.ndarray], None, None]:
+    """
+    Yield `(name, slice_tensor, metadata_tensor)` tuples without materializing a 3D cube:
+      - `slice_tensor` has shape `(1, 12, slice_size, slice_size)` in float32
+      - `metadata_tensor` has shape `(1, 17)` in float32
+    """
+    for filename in _expand_input_list(file_path):
+        item_path = Path(filename)
+        res = compute_patterson_slices_from_file(
+            file_path=item_path,
+            slice_size=slice_size,
+            grid_spacing=grid_spacing,
+            d_min=d_min,
+            origin_mask_radius=origin_mask_radius,
+        )
+        slice_tensor = res.array.astype(np.float32, copy=False).reshape(
+            1, NUM_PATTERSON_SLICES, slice_size, slice_size
+        )
+        meta_vec = patterson_result_to_metadata_vec(res, d_min_hint=d_min_hint).reshape(1, -1)
+        yield item_path.name, slice_tensor, meta_vec
 
 
 def parse_input(
@@ -153,6 +187,7 @@ def _run_pytorch_inference(
     use_gpu: bool,
 ) -> None:
     import torch
+    from slicesolv import MultiSlice2DNet
     from usolv import ResidualUNetSE3D
     from vitsolv import ViTVNet, get_3DReg_config
 
@@ -165,11 +200,15 @@ def _run_pytorch_inference(
         grid_n = grid_size_override or int(ckpt_obj.get("grid_size", DEFAULT_GRID_SIZE[0]))
     else:
         state_dict = ckpt_obj
-        arch = arch_override or ("vitvnet" if "vit" in os.path.basename(model_path).lower() else "unet")
+        bname = os.path.basename(model_path).lower()
+        inferred = "slicesolv" if "slice" in bname else ("vitvnet" if "vit" in bname else "unet")
+        arch = arch_override or inferred
         grid_n = grid_size_override or DEFAULT_GRID_SIZE[0]
 
     grid_size = (grid_n, grid_n, grid_n)
-    if arch == "vitvnet":
+    if arch == "slicesolv":
+        model = MultiSlice2DNet()
+    elif arch == "vitvnet":
         model = ViTVNet(config=get_3DReg_config(grid_size=grid_n), img_size=grid_size)
     else:
         model = ResidualUNetSE3D(in_channels=1, f_maps=[16, 32, 64, 128, 256])
@@ -179,14 +218,24 @@ def _run_pytorch_inference(
     model = model.to(device)
     model.eval()
 
-    stream = parse_input_with_metadata(
-        input_path,
-        grid_size=grid_size,
-        grid_spacing=grid_spacing,
-        d_min=d_min,
-        origin_mask_radius=origin_mask_radius,
-        d_min_hint=d_min_hint,
-    )
+    if arch == "slicesolv":
+        stream = parse_slices_with_metadata(
+            input_path,
+            slice_size=grid_n,
+            grid_spacing=grid_spacing,
+            d_min=d_min,
+            origin_mask_radius=origin_mask_radius,
+            d_min_hint=d_min_hint,
+        )
+    else:
+        stream = parse_input_with_metadata(
+            input_path,
+            grid_size=grid_size,
+            grid_spacing=grid_spacing,
+            d_min=d_min,
+            origin_mask_radius=origin_mask_radius,
+            d_min_hint=d_min_hint,
+        )
     with torch.no_grad():
         for name, vol_np, meta_np in stream:
             vol_t = torch.from_numpy(vol_np).to(device)
@@ -210,7 +259,7 @@ def main() -> None:
         default="unet_model.onnx",
         help="Path to PyTorch (.pt), ONNX (.onnx), or tree-descriptor (.joblib) model file.",
     )
-    parser.add_argument("--arch", choices=("unet", "vitvnet"), default=None, help="Architecture hint for raw PyTorch state_dicts.")
+    parser.add_argument("--arch", choices=("unet", "vitvnet", "slicesolv"), default=None, help="Architecture hint for raw PyTorch state_dicts.")
     parser.add_argument("--grid-size", type=int, default=None)
     parser.add_argument("--grid-spacing", type=float, default=None)
     parser.add_argument("--d-min", type=float, default=None)
@@ -272,23 +321,37 @@ def main() -> None:
     onnx_model = ort.InferenceSession(resolved_model, providers=providers)
 
     inputs_meta = onnx_model.get_inputs()
-    if args.grid_size is not None:
-        grid_size = (args.grid_size, args.grid_size, args.grid_size)
+    in_shape = inputs_meta[0].shape
+    is_2d_slices = (len(in_shape) == 4 and in_shape[1] == NUM_PATTERSON_SLICES) or (args.arch == "slicesolv")
+
+    if is_2d_slices:
+        slice_n = args.grid_size or (
+            int(in_shape[2]) if len(in_shape) == 4 and isinstance(in_shape[2], int) and in_shape[2] > 0 else DEFAULT_SLICE_SIZE
+        )
+        stream = parse_slices_with_metadata(
+            args.input_path,
+            slice_size=slice_n,
+            grid_spacing=grid_spacing,
+            d_min=d_min,
+            origin_mask_radius=origin_mask_radius,
+            d_min_hint=args.d_min_hint,
+        )
     else:
-        in_shape = inputs_meta[0].shape
-        if len(in_shape) == 5 and all(isinstance(d, int) and d > 0 for d in in_shape[2:]):
+        if args.grid_size is not None:
+            grid_size = (args.grid_size, args.grid_size, args.grid_size)
+        elif len(in_shape) == 5 and all(isinstance(d, int) and d > 0 for d in in_shape[2:]):
             grid_size = (int(in_shape[2]), int(in_shape[3]), int(in_shape[4]))
         else:
             grid_size = DEFAULT_GRID_SIZE
 
-    stream = parse_input_with_metadata(
-        args.input_path,
-        grid_size=grid_size,
-        grid_spacing=grid_spacing,
-        d_min=d_min,
-        origin_mask_radius=origin_mask_radius,
-        d_min_hint=args.d_min_hint,
-    )
+        stream = parse_input_with_metadata(
+            args.input_path,
+            grid_size=grid_size,
+            grid_spacing=grid_spacing,
+            d_min=d_min,
+            origin_mask_radius=origin_mask_radius,
+            d_min_hint=args.d_min_hint,
+        )
 
     vol_name = inputs_meta[0].name
     meta_name = inputs_meta[1].name if len(inputs_meta) >= 2 else None
