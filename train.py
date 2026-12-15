@@ -12,6 +12,12 @@ Priority 3 training features:
 Usage:
     python train.py training_data.txt validation_data.txt unet --map-metadata map_metadata.tsv
     torchrun --nproc_per_node=2 train.py training_data.txt validation_data.txt unet
+
+Each epoch overwrites models/last_<type>.pt (weights + optimizer and AMP state) and, when
+validation RMSE improves, models/best_<type>.pt; no per-epoch weight files are kept. To
+continue a run with a longer schedule (run from the same directory; --lr sets the new
+schedule's peak):
+    python train.py ... unet --resume models/last_unet.pt --epochs 40
 """
 
 import argparse
@@ -34,6 +40,7 @@ from build_dataset import family_weights
 from dl_common import load_dl_metadata_tsv
 from get_data import MapDataset
 from patterson import DEFAULT_GRID_SIZE
+from patterson_slices import NUM_PATTERSON_SLICES
 from slicesolv import MultiSlice2DNet
 from usolv import ResidualUNetSE3D
 from vitsolv import ViTVNet, get_3DReg_config
@@ -145,6 +152,26 @@ def get_training_data(
     return train_in, train_out, train_names, val_in, val_out, val_names
 
 
+def check_input_shape(npy_path: str, model_type: str, grid_size: int) -> None:
+    """
+    Fail fast when a split file points at inputs of the wrong kind for `model_type`:
+    `slicesolv` needs (12, H, W) slice stacks from patterson_slices.py, while `unet` and
+    `vitvnet` need (G, G, G) Patterson grids from generate_maps.py.
+    """
+    shape = tuple(np.load(npy_path, mmap_mode="r").shape)
+    if model_type == "slicesolv":
+        ok = len(shape) == 3 and shape[0] == NUM_PATTERSON_SLICES
+        expected = f"({NUM_PATTERSON_SLICES}, H, W) slice stack (patterson_slices.py output)"
+    else:
+        ok = shape == (grid_size, grid_size, grid_size)
+        expected = f"({grid_size}, {grid_size}, {grid_size}) Patterson grid (generate_maps.py output)"
+    if not ok:
+        raise SystemExit(
+            f"Input {npy_path} has shape {shape}, but model '{model_type}' expects a {expected}. "
+            "Check the npy paths in the split files (e.g. slices_out/ vs maps_out/) or --grid-size."
+        )
+
+
 def _pearson_r(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     if len(y_true) < 2 or np.std(y_true) < 1e-12 or np.std(y_pred) < 1e-12:
         return float("nan")
@@ -206,8 +233,16 @@ def main() -> None:
         help="manifest.tsv from build_dataset.py: down-weight entries by 1/n_family**power.",
     )
     parser.add_argument("--family-weight-power", type=float, default=0.5)
-    parser.add_argument("--resume", type=str, default=None, help="Checkpoint path to resume from.")
-    parser.add_argument("--epoch-start", type=int, default=0, help="Starting epoch index when resuming.")
+    parser.add_argument(
+        "--resume", type=str, default=None,
+        help="Checkpoint to resume from. models/last_<model_type>.pt also restores optimizer and AMP "
+             "scaler state; best_<model_type>.pt or a bare state dict (e.g. models/model_N from older runs) restores weights only.",
+    )
+    parser.add_argument(
+        "--epoch-start", type=int, default=None,
+        help="Starting epoch index when resuming (default: the epoch after the checkpoint's; "
+             "required for bare model_N state dicts, which record no epoch).",
+    )
     args = parser.parse_args()
 
     # DistributedDataParallel setup if launched via `torchrun`
@@ -263,6 +298,9 @@ def main() -> None:
         validation_output,
         validation_names,
     ) = get_training_data(training_input_file_path, validation_input_file_path)
+    for split_paths in (training_input, validation_input):
+        if split_paths:
+            check_input_shape(split_paths[0], args.model_type, args.grid_size)
 
     lds_weights = compute_lds_weights(training_output)
     if args.family_weights is not None:
@@ -310,13 +348,27 @@ def main() -> None:
     # Fit internal metadata standardization buffers directly from finite training metadata
     base_model.fit_metadata_scaler(training_data.metadata.numpy())  # type: ignore[operator]
 
+    # Training state carried over from a resumed checkpoint (optimizer/scaler only exist in last_*.pt).
+    resume_meta: dict = {}
+    epoch_start = args.epoch_start if args.epoch_start is not None else 0
     if args.resume is not None:
-        if is_main:
-            print(f"Loading model {args.resume} (starting at epoch {args.epoch_start})")
         ckpt_obj = torch.load(args.resume, map_location="cpu", weights_only=True)
-        state_dict = ckpt_obj["state_dict"] if isinstance(ckpt_obj, dict) and "state_dict" in ckpt_obj else ckpt_obj
+        if isinstance(ckpt_obj, dict) and "state_dict" in ckpt_obj:
+            state_dict = ckpt_obj["state_dict"]
+            resume_meta = ckpt_obj
+        else:
+            state_dict = ckpt_obj
         clean_state = {k.removeprefix("module."): v for k, v in state_dict.items()}
         base_model.load_state_dict(clean_state)
+        if args.epoch_start is None:
+            if "epoch" not in resume_meta:
+                raise SystemExit(
+                    f"{args.resume} records no epoch: pass --epoch-start (e.g. N + 1 for models/model_N)."
+                )
+            epoch_start = int(resume_meta["epoch"]) + 1
+        if is_main:
+            kind = "weights + optimizer state" if "optimizer" in resume_meta else "weights only"
+            print(f"Loading model {args.resume} ({kind}; starting at epoch {epoch_start})")
 
     model: nn.Module = base_model.to(device)
     if is_ddp:
@@ -354,23 +406,48 @@ def main() -> None:
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
+    if "optimizer" in resume_meta:
+        optimizer.load_state_dict(resume_meta["optimizer"])
+        # Keep Adam moments, but take lr / weight decay from this run's arguments so a resumed
+        # run can use a new schedule (the scheduler below re-derives lr from initial_lr).
+        for group in optimizer.param_groups:
+            group.pop("initial_lr", None)
+            group["lr"] = args.lr
+            group["weight_decay"] = args.weight_decay
     scheduler = _build_warmup_cosine_scheduler(
         optimizer, total_epochs=args.epochs, warmup_epochs=args.warmup_epochs
     )
-    for _ in range(args.epoch_start):
+    for _ in range(epoch_start):
         scheduler.step()
 
     use_amp = (device.type == "cuda") and (not args.no_amp)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    if use_amp and "scaler" in resume_meta:
+        scaler.load_state_dict(resume_meta["scaler"])
 
     models_dir = os.path.join(abs_path, "models")
     if is_main:
         os.makedirs(models_dir, exist_ok=True)
 
+    best_path = os.path.join(models_dir, f"best_{args.model_type}.pt")
     best_val_rmse = float("inf")
+    if args.resume is not None:
+        # Never let a resumed run overwrite a better best_*.pt with a worse epoch.
+        if "best_val_rmse" in resume_meta:
+            best_val_rmse = float(resume_meta["best_val_rmse"])
+        elif "val_rmse" in resume_meta:
+            best_val_rmse = float(resume_meta["val_rmse"])
+        if os.path.isfile(best_path):
+            existing = torch.load(best_path, map_location="cpu", weights_only=True)
+            if isinstance(existing, dict) and "val_rmse" in existing:
+                best_val_rmse = min(best_val_rmse, float(existing["val_rmse"]))
+        if is_main and math.isfinite(best_val_rmse):
+            print(f"Best validation RMSE so far: {best_val_rmse:.2f}% (only better epochs replace {best_path})")
+        if is_main:
+            print(f"Learning rate for epoch {epoch_start}: {optimizer.param_groups[0]['lr']:.2e}")
 
     try:
-        for epoch in range(args.epoch_start, args.epochs):
+        for epoch in range(epoch_start, args.epochs):
             t0 = time.time()
             if train_sampler is not None:
                 train_sampler.set_epoch(epoch)
@@ -417,8 +494,6 @@ def main() -> None:
 
             if is_main:
                 raw_state = _unwrap_model(model).state_dict()
-                ckpt_path = os.path.join(models_dir, f"model_{epoch}")
-                torch.save(raw_state, ckpt_path)
 
                 model.eval()
                 val_losses: List[float] = []
@@ -451,7 +526,6 @@ def main() -> None:
 
                 if math.isfinite(val_rmse) and val_rmse <= best_val_rmse:
                     best_val_rmse = val_rmse
-                    best_path = os.path.join(models_dir, f"best_{args.model_type}.pt")
                     torch.save(
                         {
                             "state_dict": raw_state,
@@ -462,6 +536,24 @@ def main() -> None:
                         },
                         best_path,
                     )
+
+                # Full training state of the latest epoch, for `--resume models/last_<type>.pt`.
+                # Written to a temporary file first so an interrupted save cannot corrupt it.
+                last_path = os.path.join(models_dir, f"last_{args.model_type}.pt")
+                torch.save(
+                    {
+                        "state_dict": raw_state,
+                        "optimizer": optimizer.state_dict(),
+                        "scaler": scaler.state_dict(),
+                        "model_type": args.model_type,
+                        "grid_size": args.grid_size,
+                        "epoch": epoch,
+                        "val_rmse": val_rmse,
+                        "best_val_rmse": best_val_rmse,
+                    },
+                    last_path + ".tmp",
+                )
+                os.replace(last_path + ".tmp", last_path)
 
                 elapsed = time.time() - t0
                 print(

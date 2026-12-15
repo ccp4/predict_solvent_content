@@ -53,43 +53,51 @@ SOLVENT_BUFFER_RESNAMES: Set[str] = {
     "CAC", "BME", "DTT", "NH4", "URE", "IPA", "EOH", "MOH",
 }
 
-# 15-term Chebyshev polynomial fit to empirical log P(solvent_fraction) on [0, 1]
-# (Zwart / mmtbx.scaling.matthews / SIMBAD)
-_CHEBYSHEV_SOLV_COEFFS = [
-    -14.105436736742137,
-    -0.47015366358636385,
-    -2.9151681976244639,
-    -0.49308859741473005,
-    0.90132625209729045,
-    0.033529051311488103,
-    0.088901407582105796,
-    0.10749856607909694,
-    0.055000918494099861,
-    -0.052424473641668454,
-    -0.045698882840119227,
-    0.076048484096718036,
-    -0.097645159906868589,
-    0.03904454313991608,
-    -0.072186667173865071,
+# Kantardjieff & Rupp (2003), Protein Sci. 12:1865-1871: the resolution-dependent
+# Matthews probabilities used by CCP4 MATTHEWS_COEF (P(reso) column).  Parameters
+# are the authors' published file, verbatim:
+#   https://www.ruppweb.org/mattprob/mattprob_params.dat  (B. Rupp, June 1 2003)
+# Each protein column covers all data at or better than its `binmax`; a query
+# resolution uses the first column with d_min <= binmax (the last column, all
+# data to 5 A, for worse or missing resolution).  Fit function, from the file:
+#   P(V_M) = yo + a * exp(-exp(-z) - z*s + 1),  z = (V_M - xc) / w
+# Checked against CCP4 9 matthews_coef: max |dP(reso)| < 0.01 over 108 cases
+# (0.9-6.0 A, 9-47 kDa), within its 2-decimal output precision.  Note that
+# CCP4's resolution-free P(tot) uses a curve not in this file, so with no
+# resolution these probabilities match neither column exactly.
+_KR2003_PROTEIN = [
+    # (binmax, yo, xc, w, a, s)
+    (1.199, 0.085, 2.052, 0.213, 28.38, 0.953),
+    (1.501, 0.312, 2.102, 0.214, 102.7, 0.807),
+    (1.650, 0.400, 2.122, 0.220, 187.5, 0.775),
+    (1.801, 0.503, 2.132, 0.225, 339.3, 0.702),
+    (1.901, 0.597, 2.140, 0.226, 434.1, 0.648),
+    (2.001, 0.729, 2.155, 0.231, 540.5, 0.640),
+    (2.201, 1.052, 2.171, 0.236, 686.2, 0.635),
+    (2.401, 1.781, 2.182, 0.241, 767.9, 0.589),
+    (2.601, 2.852, 2.191, 0.242, 835.9, 0.584),
+    (2.801, 3.386, 2.192, 0.244, 856.9, 0.542),
+    (3.101, 3.841, 2.205, 0.244, 854.0, 0.500),
+    (3.501, 4.281, 2.211, 0.244, 849.6, 0.485),
+    (5.001, 4.592, 2.210, 0.245, 846.7, 0.480),
 ]
-_SOLV_CHEB_POLY = np.polynomial.Chebyshev(_CHEBYSHEV_SOLV_COEFFS, domain=[0.0, 1.0])
 
-# Kantardjieff & Rupp (2003), Protein Science 12:1865-1871 Table 1 parameters
-# Modified extreme-value distribution for V_M conditional on resolution d_min:
-# P(V_M) = y0 + A * exp(-exp(-z) - z + 1),  z = (V_M - V_bar) / w
-_KR2003_BINS = [
-    # (d_min_upper, y0, V_bar, w, A)
-    (1.20, 0.00084, 2.042, 0.213, 2.020),
-    (1.50, 0.00215, 2.087, 0.240, 1.751),
-    (1.80, 0.00450, 2.155, 0.278, 1.506),
-    (2.00, 0.00619, 2.212, 0.306, 1.365),
-    (2.20, 0.00780, 2.263, 0.334, 1.250),
-    (2.50, 0.00980, 2.336, 0.378, 1.102),
-    (2.80, 0.01210, 2.422, 0.432, 0.963),
-    (3.20, 0.01540, 2.553, 0.515, 0.806),
-    (3.80, 0.01950, 2.748, 0.635, 0.650),
-    (float("inf"), 0.02450, 2.980, 0.780, 0.515),
-]
+
+def _kr2003_params(d_min: Optional[float]) -> Tuple[float, float, float, float, float]:
+    """(yo, xc, w, a, s) for the resolution bin CCP4 MATTHEWS_COEF would use."""
+    if d_min is not None and math.isfinite(d_min) and d_min > 0.0:
+        for binmax, *params in _KR2003_PROTEIN:
+            if d_min <= binmax:
+                return tuple(params)  # type: ignore[return-value]
+    return tuple(_KR2003_PROTEIN[-1][1:])  # type: ignore[return-value]
+
+
+def kr2003_vm_pdf(vm: float, d_min: Optional[float] = None) -> float:
+    """Unnormalised Kantardjieff & Rupp (2003) probability density of V_M (A^3/Da)."""
+    yo, xc, w, a, s = _kr2003_params(d_min)
+    z = (vm - xc) / w
+    z = max(-20.0, min(50.0, z))  # avoid overflow in exp(-z) far from the peak
+    return yo + a * math.exp(-math.exp(-z) - z * s + 1.0)
 
 
 def solvent_pct_from_asu_mw(
@@ -111,44 +119,23 @@ def matthews_probabilities(
     density: float = PROTEIN_DENSITY_G_CM3,
 ) -> List[Tuple[int, float, float, float]]:
     """
-    Evaluate integer copy numbers N = 1, 2, ... in `asu_volume` for `protomer_mw` (Da).
-
-    Uses Kantardjieff & Rupp (2003) resolution-conditional density when `d_min` > 0
-    is available, otherwise falls back to the empirical Chebyshev solvent prior.
+    Evaluate integer copy numbers N = 1, 2, ... in `asu_volume` for `protomer_mw` (Da),
+    as CCP4 MATTHEWS_COEF does: every N with positive solvent content, scored by the
+    Kantardjieff & Rupp (2003) V_M density for resolution `d_min` and normalised over N.
 
     Returns list of `(nmol, vm, solvent_pct, normalized_prob)`.
     """
     if protomer_mw <= 0.0 or asu_volume <= 0.0:
         return []
 
-    kr_params = None
-    if d_min is not None and math.isfinite(d_min) and d_min > 0.0:
-        for upper, y0, v_bar, w, amp in _KR2003_BINS:
-            if d_min <= upper:
-                kr_params = (y0, v_bar, w, amp)
-                break
-
     raw_candidates: List[Tuple[int, float, float, float]] = []
-    nmol = 1
-    while True:
+    for nmol in range(1, 1001):
         mw_tot = nmol * protomer_mw
         solv_pct = solvent_pct_from_asu_mw(mw_tot, asu_volume, density=density)
-        if solv_pct <= 2.0:
+        if solv_pct <= 0.0:
             break
-        solv_frac = solv_pct / 100.0
         vm = asu_volume / mw_tot
-        if 0.02 < solv_frac < 0.98:
-            if kr_params is not None:
-                y0, v_bar, w, amp = kr_params
-                z = (vm - v_bar) / w
-                z_clamped = max(-20.0, min(50.0, z))
-                unnorm_p = max(1e-12, y0 + amp * math.exp(-math.exp(-z_clamped) - z_clamped + 1.0))
-            else:
-                unnorm_p = math.exp(float(_SOLV_CHEB_POLY(solv_frac)))
-            raw_candidates.append((nmol, vm, solv_pct, unnorm_p))
-        nmol += 1
-        if nmol > 200:
-            break
+        raw_candidates.append((nmol, vm, solv_pct, kr2003_vm_pdf(vm, d_min)))
 
     total_p = sum(item[3] for item in raw_candidates)
     if total_p <= 0.0:

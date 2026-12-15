@@ -210,6 +210,25 @@ class TestPriority1(unittest.TestCase):
             bench = evaluate_baselines(records, splits)
             self.assertTrue("val" in bench or "test" in bench)
 
+    def test_crystal_form_merge_does_not_chain(self):
+        # 200 entries in one space group, each ASU volume 0.5% above the last and identical MW:
+        # neighbours match, but the run spans ~170%, so it must not collapse into one group.
+        records = [
+            {"pdb_code": f"x{i:03d}", "real_solv": 30.0 + 0.2 * i, "protomer_mw": 20000.0,
+             "asu_volume": 30000.0 * (1.005 ** i), "spacegroup_number": 19}
+            for i in range(200)
+        ]
+        clu = {r["pdb_code"]: r["pdb_code"] for r in records}
+        splits = stratified_cluster_split(records, clu, val_frac=0.1, test_frac=0.1, seed=1)
+        counts = {s: sum(1 for v in splits.values() if v == s) for s in ("train", "val", "test")}
+        self.assertLessEqual(counts["val"], 21)
+        self.assertLessEqual(counts["test"], 21)
+        self.assertGreater(counts["train"], 150)
+
+        off = stratified_cluster_split(records, clu, val_frac=0.1, test_frac=0.1, seed=1,
+                                       merge_crystal_forms=False)
+        self.assertEqual(set(off), set(clu))
+
     def test_models_128_and_train_smoke(self):
         # Verify both architectures work on 128^3 and usolv has distinct downsample weights
         unet = ResidualUNetSE3D(in_channels=1, f_maps=[8, 16, 32, 64, 128])
@@ -292,7 +311,8 @@ class TestPriority1(unittest.TestCase):
                 cwd=str(tmp_p),
                 check=True,
             )
-            self.assertTrue((tmp_p / "models" / "model_0").is_file())
+            self.assertTrue((tmp_p / "models" / "last_unet.pt").is_file())
+            self.assertFalse((tmp_p / "models" / "model_0").exists())
             self.assertTrue((tmp_p / "validation_correlation_0.txt").is_file())
 
 

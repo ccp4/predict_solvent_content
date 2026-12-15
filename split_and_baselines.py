@@ -204,10 +204,14 @@ def stratified_cluster_split(
     val_frac: float = 0.10,
     test_frac: float = 0.10,
     seed: int = 42,
+    merge_crystal_forms: bool = True,
 ) -> Dict[str, str]:
     """
     Assign sequence + crystal-form clusters to 'train', 'val', or 'test' while
     stratifying across solvent-content quantiles and keeping whole clusters intact.
+
+    `merge_crystal_forms=False` skips the crystal-form grouping, for when
+    `cluster_map` already accounts for it (e.g. build_dataset.py components).
     """
     uf = _UnionFind([r["pdb_code"] for r in records])
     by_seq_cluster: Dict[str, List[str]] = defaultdict(list)
@@ -218,18 +222,29 @@ def stratified_cluster_split(
         for m in members[1:]:
             uf.union(members[0], m)
 
-    # Also group nearly identical crystal forms (same spacegroup + ASU volume within 1%)
-    # if they have matching protomer MW within 2%
-    sorted_by_asu = sorted(records, key=lambda x: (x["spacegroup_number"], x["asu_volume"]))
-    for idx in range(1, len(sorted_by_asu)):
-        prev_r = sorted_by_asu[idx - 1]
-        curr_r = sorted_by_asu[idx]
-        if prev_r["spacegroup_number"] == curr_r["spacegroup_number"]:
-            v1, v2 = prev_r["asu_volume"], curr_r["asu_volume"]
-            m1, m2 = prev_r["protomer_mw"], curr_r["protomer_mw"]
-            if max(v1, v2) > 0 and abs(v1 - v2) / max(v1, v2) < 0.01:
+    # Also group nearly identical crystal forms (same spacegroup + ASU volume within 1%
+    # + protomer MW within 2%). Each entry is compared with the anchor (first entry) of
+    # its run rather than its sorted neighbour, so small steps cannot chain thousands of
+    # unrelated entries into one giant group.
+    if merge_crystal_forms:
+        sorted_by_asu = sorted(records, key=lambda x: (x["spacegroup_number"], x["asu_volume"]))
+        anchors: List[Dict] = []  # candidate anchors in the current space group, by ASU volume
+        for curr_r in sorted_by_asu:
+            if anchors and anchors[0]["spacegroup_number"] != curr_r["spacegroup_number"]:
+                anchors = []
+            v2, m2 = curr_r["asu_volume"], curr_r["protomer_mw"]
+            # Drop anchors whose volume is now more than 1% below the current entry
+            anchors = [a for a in anchors if v2 <= 0 or (v2 - a["asu_volume"]) / v2 < 0.01]
+            match = None
+            for a in anchors:
+                m1 = a["protomer_mw"]
                 if max(m1, m2) > 0 and abs(m1 - m2) / max(m1, m2) < 0.02:
-                    uf.union(prev_r["pdb_code"], curr_r["pdb_code"])
+                    match = a
+                    break
+            if match is not None:
+                uf.union(match["pdb_code"], curr_r["pdb_code"])
+            else:
+                anchors.append(curr_r)
 
     clusters: Dict[str, List[Dict]] = defaultdict(list)
     for r in records:
@@ -260,9 +275,12 @@ def stratified_cluster_split(
             val_def = val_frac - (counts["val"] / seen)
             test_def = test_frac - (counts["test"] / seen)
 
-            if counts["test"] < target_test and test_def >= val_def and test_def > 0:
+            # A cluster that would overshoot a held-out target by >5% goes to train instead
+            test_fits = counts["test"] + sz <= max(target_test * 1.05, 1)
+            val_fits = counts["val"] + sz <= max(target_val * 1.05, 1)
+            if counts["test"] < target_test and test_fits and test_def >= val_def and test_def > 0:
                 split = "test"
-            elif counts["val"] < target_val and val_def > 0:
+            elif counts["val"] < target_val and val_fits and val_def > 0:
                 split = "val"
             else:
                 split = "train"
@@ -461,6 +479,10 @@ def main() -> None:
             cand = args.map_dir / f"{c}.npy"
             if cand.is_file():
                 npy_by_code[c] = str(cand.resolve())
+        n_before = len(records)
+        records = [r for r in records if (args.map_dir / f"{r['pdb_code']}.npy").is_file()]
+        if len(records) < n_before:
+            print(f"Dropped {n_before - len(records)} entries with no .npy file in {args.map_dir}.")
 
     pdb_codes = [r["pdb_code"] for r in records]
     if args.groups is not None:
@@ -479,6 +501,7 @@ def main() -> None:
         val_frac=args.val_frac,
         test_frac=args.test_frac,
         seed=args.seed,
+        merge_crystal_forms=args.groups is None,
     )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
