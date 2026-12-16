@@ -13,14 +13,17 @@ Usage:
     python train.py training_data.txt validation_data.txt unet --map-metadata map_metadata.tsv
     torchrun --nproc_per_node=2 train.py training_data.txt validation_data.txt unet
 
-Each epoch overwrites models/last_<type>.pt (weights + optimizer and AMP state) and, when
-validation RMSE improves, models/best_<type>.pt; no per-epoch weight files are kept. To
+Validation, and so best_<type>.pt, use an exponential moving average (EMA) of the weights
+(--ema-decay, 0 disables); the epoch log also shows the raw weights' RMSE for comparison.
+Each epoch overwrites models/last_<type>.pt (raw and EMA weights + optimizer and AMP state)
+and, when validation RMSE improves, models/best_<type>.pt; no per-epoch weight files are kept. To
 continue a run with a longer schedule (run from the same directory; --lr sets the new
 schedule's peak):
     python train.py ... unet --resume models/last_unet.pt --epochs 40
 """
 
 import argparse
+import copy
 import math
 import os
 from pathlib import Path
@@ -42,7 +45,7 @@ from get_data import MapDataset
 from patterson import DEFAULT_GRID_SIZE
 from patterson_slices import NUM_PATTERSON_SLICES
 from slicesolv import MultiSlice2DNet
-from usolv import ResidualUNetSE3D
+from usolv import UNET_PRESETS, build_unet
 from vitsolv import ViTVNet, get_3DReg_config
 
 
@@ -182,6 +185,40 @@ def _unwrap_model(model: nn.Module) -> nn.Module:
     return model.module if isinstance(model, (nn.DataParallel, DDP)) else model
 
 
+class ModelEMA:
+    """
+    Exponential moving average of model weights, updated after every optimizer step.
+
+    The effective decay ramps up as `min(decay, (1 + n) / (10 + n))` over the first updates,
+    so the average is not dominated by the random initial weights. Buffers (e.g. the fitted
+    metadata scaler) are copied rather than averaged. Validation and best_<type>.pt use these
+    averaged weights, which are smoother than the raw weights at any single step.
+    """
+
+    def __init__(self, model: nn.Module, decay: float) -> None:
+        self.decay = decay
+        self.updates = 0
+        self.module = copy.deepcopy(model).eval()
+        for p in self.module.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        self.updates += 1
+        d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+        ema_params = list(self.module.parameters())
+        torch._foreach_lerp_(ema_params, [p.detach() for p in model.parameters()], 1.0 - d)
+        for b_ema, b in zip(self.module.buffers(), model.buffers()):
+            b_ema.copy_(b)
+
+    def state_dict(self) -> dict:
+        return {"state_dict": self.module.state_dict(), "updates": self.updates}
+
+    def load_state_dict(self, state: dict) -> None:
+        self.module.load_state_dict(state["state_dict"])
+        self.updates = int(state["updates"])
+
+
 def _build_warmup_cosine_scheduler(
     optimizer: torch.optim.Optimizer,
     total_epochs: int,
@@ -216,6 +253,11 @@ def main() -> None:
         help="Path to map_metadata.tsv for pre-phasing metadata fusion (auto-detected if ./map_metadata.tsv exists).",
     )
     parser.add_argument("--grid-size", type=int, default=DEFAULT_GRID_SIZE[0])
+    parser.add_argument(
+        "--unet-size", choices=tuple(UNET_PRESETS), default="base",
+        help="Width/depth preset for the unet model (see UNET_PRESETS in usolv.py): base 12.5M, "
+             "large 39M, xlarge 69M parameters.",
+    )
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--warmup-epochs", type=int, default=3)
@@ -233,6 +275,11 @@ def main() -> None:
         help="manifest.tsv from build_dataset.py: down-weight entries by 1/n_family**power.",
     )
     parser.add_argument("--family-weight-power", type=float, default=0.5)
+    parser.add_argument(
+        "--ema-decay", type=float, default=0.999,
+        help="Per-step decay of the weight EMA used for validation and best_<type>.pt "
+             "(0.999 averages over ~1000 steps; 0 disables and uses the raw weights).",
+    )
     parser.add_argument(
         "--resume", type=str, default=None,
         help="Checkpoint to resume from. models/last_<model_type>.pt also restores optimizer and AMP "
@@ -334,16 +381,19 @@ def main() -> None:
         print(f"Training data size: {len(training_input)} | Validation data size: {len(validation_input)}")
 
     img_size = (args.grid_size, args.grid_size, args.grid_size)
+    model_config: Optional[dict] = None  # unet width/depth; stored in checkpoints
     if args.model_type == "vitvnet":
         config = get_3DReg_config(grid_size=args.grid_size)
         base_model: nn.Module = ViTVNet(config=config, img_size=img_size)
     elif args.model_type == "slicesolv":
         base_model = MultiSlice2DNet()
     else:
-        base_model = ResidualUNetSE3D(
-            in_channels=1,
-            f_maps=[16, 32, 64, 128, 256],
-        )
+        model_config = dict(UNET_PRESETS[args.unet_size])
+        base_model = build_unet(model_config)
+    if is_main:
+        n_params = sum(p.numel() for p in base_model.parameters()) / 1e6
+        size_note = f" '{args.unet_size}' {model_config}" if model_config is not None else ""
+        print(f"Model: {args.model_type}{size_note}, {n_params:.1f}M parameters")
 
     # Fit internal metadata standardization buffers directly from finite training metadata
     base_model.fit_metadata_scaler(training_data.metadata.numpy())  # type: ignore[operator]
@@ -359,6 +409,15 @@ def main() -> None:
         else:
             state_dict = ckpt_obj
         clean_state = {k.removeprefix("module."): v for k, v in state_dict.items()}
+        if model_config is not None:
+            # Checkpoints without a stored config predate --unet-size and are the base size.
+            ckpt_config = resume_meta.get("model_config") or UNET_PRESETS["base"]
+            if dict(ckpt_config) != model_config:
+                sizes = [k for k, v in UNET_PRESETS.items() if v == dict(ckpt_config)]
+                raise SystemExit(
+                    f"{args.resume} holds a unet of size {sizes[0] if sizes else ckpt_config}, "
+                    f"not '{args.unet_size}': pass the matching --unet-size."
+                )
         base_model.load_state_dict(clean_state)
         if args.epoch_start is None:
             if "epoch" not in resume_meta:
@@ -425,6 +484,13 @@ def main() -> None:
     if use_amp and "scaler" in resume_meta:
         scaler.load_state_dict(resume_meta["scaler"])
 
+    # Only the main rank validates and saves, so only it keeps the weight average.
+    ema: Optional[ModelEMA] = None
+    if is_main and args.ema_decay > 0.0:
+        ema = ModelEMA(_unwrap_model(model), args.ema_decay)
+        if "ema" in resume_meta:
+            ema.load_state_dict(resume_meta["ema"])
+
     models_dir = os.path.join(abs_path, "models")
     if is_main:
         os.makedirs(models_dir, exist_ok=True)
@@ -477,6 +543,8 @@ def main() -> None:
                         torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                     scaler.step(optimizer)
                     scaler.update()
+                    if ema is not None:
+                        ema.update(_unwrap_model(model))
 
                     train_losses.append(float(loss.item()))
                     lbl_np = labels.detach().cpu().numpy().ravel()
@@ -495,9 +563,15 @@ def main() -> None:
             if is_main:
                 raw_state = _unwrap_model(model).state_dict()
 
-                model.eval()
+                # Validate the EMA weights when enabled; the raw weights are scored in the same
+                # pass (one extra forward per batch, no extra data loading) for comparison.
+                raw_model = _unwrap_model(model)
+                raw_model.eval()
+                eval_model = ema.module if ema is not None else raw_model
+                eval_state = ema.module.state_dict() if ema is not None else raw_state
                 val_losses: List[float] = []
                 val_preds: List[float] = []
+                val_raw_preds: List[float] = []
                 val_targets: List[float] = []
                 val_corr_path = os.path.join(abs_path, f"validation_correlation_{epoch}.txt")
                 with open(val_corr_path, "w", encoding="utf-8") as validation_file, torch.no_grad():
@@ -506,8 +580,10 @@ def main() -> None:
                         vmetas = vmetas.to(device, dtype=torch.float32, non_blocking=pin_mem)
                         vlabels = vlabels.to(device, dtype=torch.float32, non_blocking=pin_mem)
                         with torch.amp.autocast("cuda", enabled=use_amp):
-                            voutputs = _unwrap_model(model)(vinputs, vmetas)
+                            voutputs = eval_model(vinputs, vmetas)
                             vloss = loss_fn(voutputs, vlabels)
+                            if ema is not None:
+                                val_raw_preds.extend(raw_model(vinputs, vmetas).float().cpu().numpy().ravel().tolist())
 
                         val_losses.append(float(vloss.item()))
                         vlbl_np = vlabels.cpu().numpy().ravel()
@@ -522,17 +598,23 @@ def main() -> None:
                 va_t = np.asarray(val_targets) * 100.0
                 va_p = np.asarray(val_preds) * 100.0
                 val_rmse = float(np.sqrt(np.mean((va_t - va_p) ** 2))) if len(va_t) > 0 else float("nan")
+                raw_note = ""
+                if ema is not None and len(va_t) > 0:
+                    raw_rmse = float(np.sqrt(np.mean((va_t - np.asarray(val_raw_preds) * 100.0) ** 2)))
+                    raw_note = f" (raw weights {raw_rmse:.2f}%)"
                 cur_lr = optimizer.param_groups[0]["lr"]
 
                 if math.isfinite(val_rmse) and val_rmse <= best_val_rmse:
                     best_val_rmse = val_rmse
                     torch.save(
                         {
-                            "state_dict": raw_state,
+                            "state_dict": eval_state,
                             "model_type": args.model_type,
                             "grid_size": args.grid_size,
+                            "model_config": model_config,
                             "epoch": epoch,
                             "val_rmse": val_rmse,
+                            "ema": ema is not None,
                         },
                         best_path,
                     )
@@ -547,9 +629,11 @@ def main() -> None:
                         "scaler": scaler.state_dict(),
                         "model_type": args.model_type,
                         "grid_size": args.grid_size,
+                        "model_config": model_config,
                         "epoch": epoch,
                         "val_rmse": val_rmse,
                         "best_val_rmse": best_val_rmse,
+                        **({"ema": ema.state_dict()} if ema is not None else {}),
                     },
                     last_path + ".tmp",
                 )
@@ -559,7 +643,7 @@ def main() -> None:
                 print(
                     f"Epoch {epoch:02d} ({elapsed:.1f}s, lr={cur_lr:.2e}) | "
                     f"Train Loss={np.mean(train_losses):.5f}, MAE={np.mean(np.abs(tr_t - tr_p)):.2f}%, r={_pearson_r(tr_t, tr_p):.4f} | "
-                    f"Val Loss={np.mean(val_losses):.5f}, RMSE={val_rmse:.2f}%, MAE={np.mean(np.abs(va_t - va_p)):.2f}%, r={_pearson_r(va_t, va_p):.4f}"
+                    f"Val Loss={np.mean(val_losses):.5f}, RMSE={val_rmse:.2f}%{raw_note}, MAE={np.mean(np.abs(va_t - va_p)):.2f}%, r={_pearson_r(va_t, va_p):.4f}"
                 )
     finally:
         if is_ddp and dist.is_initialized():

@@ -188,7 +188,7 @@ def _run_pytorch_inference(
 ) -> None:
     import torch
     from slicesolv import MultiSlice2DNet
-    from usolv import ResidualUNetSE3D
+    from usolv import build_unet
     from vitsolv import ViTVNet, get_3DReg_config
 
     device = torch.device("cuda" if (use_gpu and torch.cuda.is_available()) else "cpu")
@@ -198,7 +198,9 @@ def _run_pytorch_inference(
         state_dict = ckpt_obj["state_dict"]
         arch = arch_override or ckpt_obj.get("model_type", "unet")
         grid_n = grid_size_override or int(ckpt_obj.get("grid_size", DEFAULT_GRID_SIZE[0]))
+        unet_config = ckpt_obj.get("model_config")
     else:
+        unet_config = None
         state_dict = ckpt_obj
         bname = os.path.basename(model_path).lower()
         inferred = "slicesolv" if "slice" in bname else ("vitvnet" if "vit" in bname else "unet")
@@ -211,7 +213,7 @@ def _run_pytorch_inference(
     elif arch == "vitvnet":
         model = ViTVNet(config=get_3DReg_config(grid_size=grid_n), img_size=grid_size)
     else:
-        model = ResidualUNetSE3D(in_channels=1, f_maps=[16, 32, 64, 128, 256])
+        model = build_unet(unet_config)  # width/depth stored by train.py; None means base size
 
     clean_state = {k.removeprefix("module."): v for k, v in state_dict.items()}
     model.load_state_dict(clean_state)

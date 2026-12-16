@@ -3,7 +3,7 @@ Streamlined 3D Residual SE-ConvNet (`ResidualUNetSE3D`) for predicting protein
 crystal solvent content from 3D Patterson maps + pre-phasing diffraction metadata.
 """
 
-from typing import List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -251,6 +251,7 @@ class EncoderStage(nn.Module):
         order: str = "gce",
         num_groups: int = 8,
         dropout_prob: float = 0.05,
+        num_blocks: int = 1,
     ) -> None:
         super().__init__()
         if apply_pooling:
@@ -268,9 +269,24 @@ class EncoderStage(nn.Module):
             num_groups=num_groups,
             dropout_prob=dropout_prob,
         )
+        # Further residual blocks at the same resolution (deeper variants). Kept in a separate
+        # list so single-block stages keep the parameter names of older checkpoints.
+        self.extra_blocks = nn.ModuleList(
+            ResNetBlockSE(
+                out_channels,
+                out_channels,
+                order=order,
+                num_groups=num_groups,
+                dropout_prob=dropout_prob,
+            )
+            for _ in range(num_blocks - 1)
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.block(self.pool(x))
+        x = self.block(self.pool(x))
+        for blk in self.extra_blocks:
+            x = blk(x)
+        return x
 
 
 def _feature_progression(init_channels: int, num_levels: int) -> List[int]:
@@ -293,6 +309,8 @@ class ResidualUNetSE3D(nn.Module):
         num_levels: int = 5,
         dropout_prob: float = 0.1,
         meta_dim: int = NUM_DL_METADATA,
+        blocks_per_stage: int = 1,
+        head_dim: int = 128,
         **kwargs,
     ) -> None:
         super().__init__()
@@ -326,6 +344,7 @@ class ResidualUNetSE3D(nn.Module):
                     order=layer_order,
                     num_groups=num_groups,
                     dropout_prob=0.5 * dropout_prob,
+                    num_blocks=blocks_per_stage,
                 )
             )
         self.encoders = nn.ModuleList(stages)
@@ -348,7 +367,7 @@ class ResidualUNetSE3D(nn.Module):
         self.fusion_head = MetadataFusionHead(
             vol_dim=vol_dim,
             meta_dim=meta_dim,
-            hidden_dim=128,
+            hidden_dim=head_dim,
             dropout_prob=dropout_prob,
         )
 
@@ -374,6 +393,33 @@ class ResidualUNetSE3D(nn.Module):
         assert radial_feat is not None
         vol_feat = torch.cat([contrast_feat, radial_feat], dim=1)
         return self.fusion_head(vol_feat, metadata)
+
+
+# Named sizes for `train.py --unet-size`. The resolved dict is stored in checkpoints as
+# "model_config" so prediction/export rebuild the same network; checkpoints without it are "base".
+UNET_PRESETS: Dict[str, Dict[str, Any]] = {
+    # Parameter counts and batch-16 training throughput at 128^3 with AMP on an RTX 6000 Ada.
+    # 58k maps from a SATA SSD load at ~110/s with 24 workers, so "large" costs no epoch time.
+    # 12.5M, ~220 samples/s: one residual block per stage.
+    "base": {"f_maps": [16, 32, 64, 128, 256], "blocks_per_stage": 1, "head_dim": 128},
+    # 39.2M, ~120 samples/s: 1.5x wider, two residual blocks per stage, wider fusion head.
+    "large": {"f_maps": [24, 48, 96, 192, 384], "blocks_per_stage": 2, "head_dim": 256},
+    # 69.0M, ~95 samples/s: 2x wider, two residual blocks per stage, wider fusion head.
+    "xlarge": {"f_maps": [32, 64, 128, 256, 512], "blocks_per_stage": 2, "head_dim": 256},
+}
+
+
+def build_unet(config: Optional[Dict[str, Any]] = None) -> "ResidualUNetSE3D":
+    """Build a ResidualUNetSE3D from a stored "model_config" dict (None means the base size)."""
+    cfg = dict(UNET_PRESETS["base"])
+    if config:
+        cfg.update(config)
+    return ResidualUNetSE3D(
+        in_channels=1,
+        f_maps=list(cfg["f_maps"]),
+        blocks_per_stage=int(cfg["blocks_per_stage"]),
+        head_dim=int(cfg["head_dim"]),
+    )
 
 
 # Alias preserved for backwards compatibility

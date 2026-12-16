@@ -15,7 +15,7 @@ from dl_common import NUM_DL_METADATA
 from patterson import DEFAULT_GRID_SIZE
 from patterson_slices import NUM_PATTERSON_SLICES
 from slicesolv import MultiSlice2DNet
-from usolv import ResidualUNetSE3D
+from usolv import build_unet
 from vitsolv import ViTVNet, get_3DReg_config
 
 
@@ -36,7 +36,9 @@ def main() -> None:
         state_dict = ckpt_obj["state_dict"]
         model_type = args.model_type or ckpt_obj.get("model_type", "unet")
         grid_n = args.grid_size or int(ckpt_obj.get("grid_size", DEFAULT_GRID_SIZE[0]))
+        unet_config = ckpt_obj.get("model_config")
     else:
+        unet_config = None
         state_dict = ckpt_obj
         model_type = args.model_type or "unet"
         grid_n = args.grid_size or DEFAULT_GRID_SIZE[0]
@@ -53,10 +55,7 @@ def main() -> None:
         shape_desc = img_size
     else:
         img_size = (grid_n, grid_n, grid_n)
-        model = ResidualUNetSE3D(
-            in_channels=1,
-            f_maps=[16, 32, 64, 128, 256],
-        )
+        model = build_unet(unet_config)  # width/depth stored by train.py; None means base size
         dummy_vol = torch.randn(1, 1, *img_size, device=device)
         shape_desc = img_size
 
