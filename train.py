@@ -6,7 +6,7 @@ Priority 3 training features:
 1. 3D octahedral cube-symmetry augmentations (48 origin-preserving rotations/reflections).
 2. Weighted Smooth L1 (Huber) loss with Inverse Label-Density Weighting (LDS) to
    prevent regression-to-the-mean while resisting extreme PDB outlier labels.
-3. Automatic Mixed Precision (`torch.amp.autocast`), `AdamW` + linear warmup +
+3. Automatic Mixed Precision (`torch.amp.autocast`, bfloat16 by default), `AdamW` + linear warmup +
    `CosineAnnealingLR`, gradient clipping, and `DistributedDataParallel` (`torchrun`).
 
 Usage:
@@ -271,6 +271,11 @@ def main() -> None:
     parser.add_argument("--no-augment", action="store_true", help="Disable 3D cube-symmetry training augmentations.")
     parser.add_argument("--no-amp", action="store_true", help="Disable CUDA automatic mixed precision.")
     parser.add_argument(
+        "--amp-dtype", choices=("bf16", "fp16"), default="bf16",
+        help="Mixed-precision dtype. bf16 has float32's range, so large activations cannot overflow "
+             "and no gradient scaler is needed; fp16 overflowed on maps with extreme Patterson peaks.",
+    )
+    parser.add_argument(
         "--family-weights", type=Path, default=None,
         help="manifest.tsv from build_dataset.py: down-weight entries by 1/n_family**power.",
     )
@@ -480,8 +485,12 @@ def main() -> None:
         scheduler.step()
 
     use_amp = (device.type == "cuda") and (not args.no_amp)
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-    if use_amp and "scaler" in resume_meta:
+    amp_dtype = torch.bfloat16 if args.amp_dtype == "bf16" else torch.float16
+    if use_amp and amp_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        raise SystemExit("This GPU does not support bfloat16: pass --amp-dtype fp16 (or --no-amp).")
+    # Loss scaling is only needed for float16's narrow range.
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
+    if scaler.is_enabled() and resume_meta.get("scaler"):
         scaler.load_state_dict(resume_meta["scaler"])
 
     # Only the main rank validates and saves, so only it keeps the weight average.
@@ -520,6 +529,7 @@ def main() -> None:
 
             model.train()
             train_losses: List[float] = []
+            skipped_batches = 0
             train_preds: List[float] = []
             train_targets: List[float] = []
 
@@ -533,20 +543,33 @@ def main() -> None:
                     weights = weights.to(device, dtype=torch.float32, non_blocking=pin_mem)
 
                     optimizer.zero_grad(set_to_none=True)
-                    with torch.amp.autocast("cuda", enabled=use_amp):
+                    with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                         outputs = model(inputs, metas)
                         loss = loss_fn(outputs, labels, weights)
 
-                    scaler.scale(loss).backward()
-                    if args.grad_clip > 0.0:
-                        scaler.unscale_(optimizer)
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                    scaler.step(optimizer)
-                    scaler.update()
-                    if ema is not None:
-                        ema.update(_unwrap_model(model))
+                    loss_val = float(loss.item())
+                    step_ok = math.isfinite(loss_val)
+                    if is_ddp:
+                        # All ranks must skip together, or the gradient all-reduce would hang.
+                        flag = torch.tensor([1.0 if step_ok else 0.0], device=device)
+                        dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+                        step_ok = bool(flag.item() > 0.5)
+                    if step_ok:
+                        scaler.scale(loss).backward()
+                        if args.grad_clip > 0.0:
+                            scaler.unscale_(optimizer)
+                            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                        scaler.step(optimizer)
+                        scaler.update()
+                        if ema is not None:
+                            ema.update(_unwrap_model(model))
+                    else:
+                        # Skip the batch here rather than leaving it to GradScaler: every skip
+                        # halves the fp16 loss scale, and once it underflows the scaler lets
+                        # NaN gradients through and corrupts every weight.
+                        skipped_batches += 1
 
-                    train_losses.append(float(loss.item()))
+                    train_losses.append(loss_val)
                     lbl_np = labels.detach().cpu().numpy().ravel()
                     out_np = outputs.detach().float().cpu().numpy().ravel()
                     train_targets.extend(lbl_np.tolist())
@@ -559,6 +582,13 @@ def main() -> None:
                     training_file.close()
 
             scheduler.step()
+
+            # Never save, or train on from, non-finite weights: stop with the previous files intact.
+            if not all(bool(torch.isfinite(p).all()) for p in model.parameters()):
+                raise SystemExit(
+                    f"Non-finite weights after epoch {epoch}; models/last_{args.model_type}.pt and "
+                    f"best_{args.model_type}.pt were left as they were before this epoch."
+                )
 
             if is_main:
                 raw_state = _unwrap_model(model).state_dict()
@@ -579,7 +609,7 @@ def main() -> None:
                         vinputs = vinputs.to(device, dtype=torch.float32, non_blocking=pin_mem)
                         vmetas = vmetas.to(device, dtype=torch.float32, non_blocking=pin_mem)
                         vlabels = vlabels.to(device, dtype=torch.float32, non_blocking=pin_mem)
-                        with torch.amp.autocast("cuda", enabled=use_amp):
+                        with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                             voutputs = eval_model(vinputs, vmetas)
                             vloss = loss_fn(voutputs, vlabels)
                             if ema is not None:
@@ -595,6 +625,12 @@ def main() -> None:
 
                 tr_t = np.asarray(train_targets) * 100.0
                 tr_p = np.asarray(train_preds) * 100.0
+                tr_ok = np.isfinite(tr_p)
+                tr_t, tr_p = tr_t[tr_ok], tr_p[tr_ok]
+                skip_note = (
+                    f", skipped {skipped_batches} non-finite batches ({int((~tr_ok).sum())} NaN predictions)"
+                    if skipped_batches else ""
+                )
                 va_t = np.asarray(val_targets) * 100.0
                 va_p = np.asarray(val_preds) * 100.0
                 val_rmse = float(np.sqrt(np.mean((va_t - va_p) ** 2))) if len(va_t) > 0 else float("nan")
@@ -642,7 +678,7 @@ def main() -> None:
                 elapsed = time.time() - t0
                 print(
                     f"Epoch {epoch:02d} ({elapsed:.1f}s, lr={cur_lr:.2e}) | "
-                    f"Train Loss={np.mean(train_losses):.5f}, MAE={np.mean(np.abs(tr_t - tr_p)):.2f}%, r={_pearson_r(tr_t, tr_p):.4f} | "
+                    f"Train Loss={np.nanmean(train_losses):.5f}, MAE={np.mean(np.abs(tr_t - tr_p)):.2f}%, r={_pearson_r(tr_t, tr_p):.4f}{skip_note} | "
                     f"Val Loss={np.mean(val_losses):.5f}, RMSE={val_rmse:.2f}%{raw_note}, MAE={np.mean(np.abs(va_t - va_p)):.2f}%, r={_pearson_r(va_t, va_p):.4f}"
                 )
     finally:

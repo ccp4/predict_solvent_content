@@ -314,6 +314,13 @@ class MetadataFusionHead(nn.Module):
         vol_features: torch.Tensor,
         metadata: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        # The head is tiny, so run it in float32 even under autocast: bfloat16 would round the
+        # sigmoid output to ~0.2% solvent steps.
+        dev_type = vol_features.device.type
+        if torch.is_autocast_enabled(dev_type):
+            with torch.autocast(device_type=dev_type, enabled=False):
+                return self.forward(vol_features.float(), metadata)
+
         bsz = vol_features.shape[0]
         v = self.vol_norm(vol_features)
 
