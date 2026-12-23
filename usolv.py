@@ -395,7 +395,7 @@ class ResidualUNetSE3D(nn.Module):
         return self.fusion_head(vol_feat, metadata)
 
 
-# Named sizes for `train.py --unet-size`. The resolved dict is stored in checkpoints as
+# Named sizes for `train.py --model-size` (alias --unet-size). The resolved dict is stored in checkpoints as
 # "model_config" so prediction/export rebuild the same network; checkpoints without it are "base".
 UNET_PRESETS: Dict[str, Dict[str, Any]] = {
     # Parameter counts and batch-16 training throughput at 128^3 with AMP on an RTX 6000 Ada.

@@ -46,7 +46,7 @@ from patterson import DEFAULT_GRID_SIZE
 from patterson_slices import NUM_PATTERSON_SLICES
 from slicesolv import MultiSlice2DNet
 from usolv import UNET_PRESETS, build_unet
-from vitsolv import ViTVNet, get_3DReg_config
+from vitsolv import VIT_PRESETS, build_vitvnet
 
 
 class WeightedMSE(nn.Module):
@@ -254,9 +254,10 @@ def main() -> None:
     )
     parser.add_argument("--grid-size", type=int, default=DEFAULT_GRID_SIZE[0])
     parser.add_argument(
-        "--unet-size", choices=tuple(UNET_PRESETS), default="base",
-        help="Width/depth preset for the unet model (see UNET_PRESETS in usolv.py): base 12.5M, "
-             "large 39M, xlarge 69M parameters.",
+        "--model-size", "--unet-size", dest="model_size", choices=tuple(UNET_PRESETS), default="base",
+        help="Width/depth preset for unet (UNET_PRESETS in usolv.py: base 12.5M, large 39M, "
+             "xlarge 69M parameters) or vitvnet (VIT_PRESETS in vitsolv.py: base 7.0M, large 23.4M, "
+             "xlarge 53.9M). Ignored for slicesolv.",
     )
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--epochs", type=int, default=40)
@@ -386,18 +387,20 @@ def main() -> None:
         print(f"Training data size: {len(training_input)} | Validation data size: {len(validation_input)}")
 
     img_size = (args.grid_size, args.grid_size, args.grid_size)
-    model_config: Optional[dict] = None  # unet width/depth; stored in checkpoints
+    # unet/vitvnet width/depth; stored in checkpoints. slicesolv has a single size.
+    size_presets: Optional[dict] = {"unet": UNET_PRESETS, "vitvnet": VIT_PRESETS}.get(args.model_type)
+    model_config: Optional[dict] = None
     if args.model_type == "vitvnet":
-        config = get_3DReg_config(grid_size=args.grid_size)
-        base_model: nn.Module = ViTVNet(config=config, img_size=img_size)
+        model_config = dict(VIT_PRESETS[args.model_size])
+        base_model: nn.Module = build_vitvnet(model_config, grid_size=args.grid_size)
     elif args.model_type == "slicesolv":
         base_model = MultiSlice2DNet()
     else:
-        model_config = dict(UNET_PRESETS[args.unet_size])
+        model_config = dict(UNET_PRESETS[args.model_size])
         base_model = build_unet(model_config)
     if is_main:
         n_params = sum(p.numel() for p in base_model.parameters()) / 1e6
-        size_note = f" '{args.unet_size}' {model_config}" if model_config is not None else ""
+        size_note = f" '{args.model_size}' {model_config}" if model_config is not None else ""
         print(f"Model: {args.model_type}{size_note}, {n_params:.1f}M parameters")
 
     # Fit internal metadata standardization buffers directly from finite training metadata
@@ -414,14 +417,15 @@ def main() -> None:
         else:
             state_dict = ckpt_obj
         clean_state = {k.removeprefix("module."): v for k, v in state_dict.items()}
-        if model_config is not None:
-            # Checkpoints without a stored config predate --unet-size and are the base size.
-            ckpt_config = resume_meta.get("model_config") or UNET_PRESETS["base"]
+        if size_presets is not None:
+            # Checkpoints without a stored config predate --model-size and are the base size.
+            ckpt_config = resume_meta.get("model_config") or size_presets["base"]
             if dict(ckpt_config) != model_config:
-                sizes = [k for k, v in UNET_PRESETS.items() if v == dict(ckpt_config)]
+                sizes = [k for k, v in size_presets.items() if v == dict(ckpt_config)]
                 raise SystemExit(
-                    f"{args.resume} holds a unet of size {sizes[0] if sizes else ckpt_config}, "
-                    f"not '{args.unet_size}': pass the matching --unet-size."
+                    f"{args.resume} holds a {args.model_type} of size "
+                    f"{sizes[0] if sizes else ckpt_config}, not '{args.model_size}': "
+                    "pass the matching --model-size."
                 )
         base_model.load_state_dict(clean_state)
         if args.epoch_start is None:

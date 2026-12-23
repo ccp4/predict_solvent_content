@@ -5,7 +5,7 @@ crystal solvent content from 3D Patterson maps + pre-phasing diffraction metadat
 
 import copy
 import math
-from typing import Optional
+from typing import Any, Dict, Optional
 import torch
 import torch.nn as nn
 from torch.nn import Conv3d, Dropout, LayerNorm, Linear, Softmax
@@ -299,6 +299,7 @@ class ViTVNet(nn.Module):
         img_size=(128, 128, 128),
         vis: bool = False,
         meta_dim: int = NUM_DL_METADATA,
+        head_dim: int = 128,
     ) -> None:
         super().__init__()
         self.transformer = Transformer(config, img_size, vis)
@@ -307,7 +308,7 @@ class ViTVNet(nn.Module):
         self.fusion_head = MetadataFusionHead(
             vol_dim=vol_dim,
             meta_dim=meta_dim,
-            hidden_dim=128,
+            hidden_dim=head_dim,
             dropout_prob=config.transformer["dropout_rate"],
         )
 
@@ -329,24 +330,65 @@ class ViTVNet(nn.Module):
         return self.fusion_head(vol_feat, metadata)
 
 
-def get_3DReg_config(grid_size: int = 128):
+# Named sizes for `train.py --model-size`. The resolved dict is stored in checkpoints as
+# "model_config" so prediction/export rebuild the same network; checkpoints without it are "base".
+# hidden_size must divide by num_heads. Every size tokenizes a G^3 map into the same (G/16)^3
+# patches (512 tokens at 128^3); only width and depth change.
+VIT_PRESETS: Dict[str, Dict[str, Any]] = {
+    # The original network: 12 heads of 21 dims, 8 transformer layers.
+    "base": {
+        "hidden_size": 252, "mlp_dim": 1008, "num_heads": 12, "num_layers": 8,
+        "encoder_channels": [16, 32, 32], "head_dim": 128,
+    },
+    # 1.5x wider transformer and CNN stem, 12 layers, wider fusion head.
+    "large": {
+        "hidden_size": 384, "mlp_dim": 1536, "num_heads": 12, "num_layers": 12,
+        "encoder_channels": [24, 48, 48], "head_dim": 256,
+    },
+    # 2x wider transformer and CNN stem, 16 layers, wider fusion head.
+    "xlarge": {
+        "hidden_size": 512, "mlp_dim": 2048, "num_heads": 16, "num_layers": 16,
+        "encoder_channels": [32, 64, 64], "head_dim": 256,
+    },
+}
+
+
+def get_3DReg_config(grid_size: int = 128, size_config: Optional[Dict[str, Any]] = None):
+    """Transformer config for `grid_size`; `size_config` overrides the base VIT_PRESETS entry."""
+    cfg = dict(VIT_PRESETS["base"])
+    if size_config:
+        cfg.update(size_config)
+    if cfg["hidden_size"] % cfg["num_heads"] != 0:
+        raise ValueError(
+            f"hidden_size {cfg['hidden_size']} is not divisible by num_heads {cfg['num_heads']}."
+        )
     patch = max(1, grid_size // 32)
     config = _make_config_dict()
     config.patches = _make_config_dict(
         {"size": (patch, patch, patch), "grid": (8, 8, 8)}
     )
-    config.hidden_size = 252
+    config.hidden_size = int(cfg["hidden_size"])
     config.transformer = _make_config_dict(
         {
-            "mlp_dim": 1008,
-            "num_heads": 12,
-            "num_layers": 8,
+            "mlp_dim": int(cfg["mlp_dim"]),
+            "num_heads": int(cfg["num_heads"]),
+            "num_layers": int(cfg["num_layers"]),
             "attention_dropout_rate": 0.05,
             "dropout_rate": 0.1,
         }
     )
     config.patch_size = patch
-    config.encoder_channels = (16, 32, 32)
+    config.encoder_channels = tuple(int(c) for c in cfg["encoder_channels"])
     config.down_factor = 2
     config.n_dims = 3
     return config
+
+
+def build_vitvnet(config: Optional[Dict[str, Any]] = None, grid_size: int = 128) -> ViTVNet:
+    """Build a ViTVNet from a stored "model_config" dict (None means the base size)."""
+    head_dim = int((config or {}).get("head_dim", VIT_PRESETS["base"]["head_dim"]))
+    return ViTVNet(
+        config=get_3DReg_config(grid_size=grid_size, size_config=config),
+        img_size=(grid_size, grid_size, grid_size),
+        head_dim=head_dim,
+    )
