@@ -69,6 +69,8 @@ class PattersonResult:
     mean_e4: float = float("nan")
     unit_cell_non_origin: Optional[np.ndarray] = None
     asu_non_origin: Optional[np.ndarray] = None
+    # (a, b, c, alpha, beta, gamma) of the grid's unit cell, in the frame of `array`; None for bare .npy grids.
+    unit_cell: Optional[Tuple[float, float, float, float, float, float]] = None
 
 
 def get_patterson_spacegroup(sg: Optional[gemmi.SpaceGroup]) -> gemmi.SpaceGroup:
@@ -534,6 +536,7 @@ def interpolate_and_normalize_patterson(
         mean_e4=float(meta.get("mean_e4", float("nan"))),
         unit_cell_non_origin=uc_vals,
         asu_non_origin=asu_vals,
+        unit_cell=tuple(float(v) for v in work_grid.unit_cell.parameters),
     )
 
 

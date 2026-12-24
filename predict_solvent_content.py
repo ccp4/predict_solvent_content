@@ -13,6 +13,11 @@ Usage:
     python predict_solvent_content.py example.mtz unet_model.onnx
     python predict_solvent_content.py example.mtz descriptor_model.joblib
     python predict_solvent_content.py example.txt models/best_unet.pt --gpu
+
+Copy number (molecules per ASU) when the protomer molecular weight is known, with a U-Net checkpoint and a head
+trained by copy_number.py on that same checkpoint:
+    python predict_solvent_content.py example.mtz models/best_unet.pt \
+        --protomer-mw 23500 --copy-number-head models/copy_number_head.pt
 """
 
 import argparse
@@ -52,11 +57,13 @@ def parse_input_with_metadata(
     d_min: Optional[float] = DEFAULT_D_MIN,
     origin_mask_radius: float = DEFAULT_ORIGIN_MASK_RADIUS,
     d_min_hint: Optional[float] = None,
-) -> Generator[Tuple[str, np.ndarray, np.ndarray], None, None]:
+    with_result: bool = False,
+) -> Generator[tuple, None, None]:
     """
     Yield `(name, patterson_tensor, metadata_tensor)` tuples where:
       - `patterson_tensor` has shape `(1, 1, N_x, N_y, N_z)` in float32
       - `metadata_tensor` has shape `(1, 17)` in float32 (`NaN` where unknown)
+    With `with_result`, the full `PattersonResult` is appended as a fourth element.
     """
     for filename in _expand_input_list(file_path):
         item_path = Path(filename)
@@ -71,7 +78,10 @@ def parse_input_with_metadata(
             1, 1, grid_size[0], grid_size[1], grid_size[2]
         )
         meta_vec = patterson_result_to_metadata_vec(res, d_min_hint=d_min_hint).reshape(1, -1)
-        yield item_path.name, vol_tensor, meta_vec
+        if with_result:
+            yield item_path.name, vol_tensor, meta_vec, res
+        else:
+            yield item_path.name, vol_tensor, meta_vec
 
 
 def parse_slices_with_metadata(
@@ -185,6 +195,8 @@ def _run_pytorch_inference(
     origin_mask_radius: float,
     d_min_hint: Optional[float],
     use_gpu: bool,
+    protomer_mw: Optional[float] = None,
+    copy_number_head: Optional[str] = None,
 ) -> None:
     import torch
     from slicesolv import MultiSlice2DNet
@@ -220,6 +232,20 @@ def _run_pytorch_inference(
     model = model.to(device)
     model.eval()
 
+    copy_predictor = None
+    if protomer_mw is not None:
+        if arch != "unet":
+            raise SystemExit("--protomer-mw needs a U-Net checkpoint (the copy-number head uses U-Net features).")
+        from copy_number import CopyNumberPredictor, attach_feature_hook
+
+        copy_predictor = CopyNumberPredictor(copy_number_head, device)
+        unet_features = attach_feature_hook(model)
+        srf_calc = None
+        if copy_predictor.needs_srf:
+            from srf import SelfRotationFunction
+
+            srf_calc = SelfRotationFunction(device, grid_size=grid_n, grid_spacing=grid_spacing)
+
     if arch == "slicesolv":
         stream = parse_slices_with_metadata(
             input_path,
@@ -237,14 +263,45 @@ def _run_pytorch_inference(
             d_min=d_min,
             origin_mask_radius=origin_mask_radius,
             d_min_hint=d_min_hint,
+            with_result=copy_predictor is not None,
         )
     with torch.no_grad():
-        for name, vol_np, meta_np in stream:
+        for item in stream:
+            name, vol_np, meta_np = item[:3]
             vol_t = torch.from_numpy(vol_np).to(device)
             meta_t = torch.from_numpy(meta_np).to(device)
             out = model(vol_t, meta_t)
             pred_pct = float(out.detach().cpu().numpy().ravel()[0]) * 100.0
             print(f"{name}: {round(pred_pct, 3)}")
+            if copy_predictor is not None:
+                _print_copy_number(copy_predictor, srf_calc, item[3], unet_features["h"][0].cpu().numpy(),
+                                   pred_pct, protomer_mw, d_min_hint)
+
+
+def _print_copy_number(predictor, srf_calc, res, features: np.ndarray, pred_pct: float, protomer_mw: float,
+                       d_min_hint: Optional[float]) -> None:
+    """Print P(N) for one crystal, or the reason it cannot be computed."""
+    d_res = res.native_d_min if math.isfinite(res.native_d_min) else (d_min_hint or float("nan"))
+    missing = [label for label, ok in (
+        ("ASU volume", math.isfinite(res.asu_volume) and res.asu_volume > 0),
+        ("resolution (pass --d-min-hint)", math.isfinite(d_res)),
+        ("space group", res.point_group_order > 0),
+        ("unit cell", res.unit_cell is not None or srf_calc is None),
+    ) if not ok]
+    if missing:
+        print(f"  copy number: not computed; the input lacks {', '.join(missing)} (use .mtz, .cif or .map input)")
+        return
+    srf_feats = None
+    if srf_calc is not None:
+        srf_feats = srf_calc.features(res.array, res.unit_cell, res.spacegroup_hm, res.origin_to_sigma)
+    result = predictor.predict(features, pred_pct, protomer_mw, res.asu_volume, d_res, res.point_group_order,
+                               srf_feats)
+    cands = result["candidates"]
+    best_n, best_p, best_s = cands[0]
+    shown = ", ".join(f"N={n}: {p:.3f}" for n, p, _ in cands[:5] if p >= 0.01)
+    print(f"  copy number: N={best_n} (P={best_p:.3f}; solvent at N={best_n}: {best_s:.1f}%)  [{shown}]")
+    flag = "  -- check the MW or composition" if result["consistency_z"] > 1.5 else ""
+    print(f"  consistency_z: {result['consistency_z']:.2f}{flag}")
 
 
 def main() -> None:
@@ -268,6 +325,17 @@ def main() -> None:
     parser.add_argument("--d-min-hint", type=float, default=None, help="Optional native d_min (A) hint for .map/.npy inputs.")
     parser.add_argument("--origin-mask-radius", type=float, default=None)
     parser.add_argument(
+        "--protomer-mw",
+        type=float,
+        default=None,
+        help="Protomer molecular weight (Da) to also predict the copy number per ASU (U-Net checkpoints only).",
+    )
+    parser.add_argument(
+        "--copy-number-head",
+        default=None,
+        help="Copy-number head trained by copy_number.py on the same U-Net checkpoint (needed with --protomer-mw).",
+    )
+    parser.add_argument(
         "--gpu",
         action="store_true",
         help="Enable GPU execution if CUDA is available.",
@@ -280,6 +348,13 @@ def main() -> None:
         else os.path.join(os.getcwd(), args.model_path)
     )
     lower_model = resolved_model.lower()
+    if args.protomer_mw is not None:
+        if args.protomer_mw <= 0:
+            parser.error("--protomer-mw must be positive (Da).")
+        if not args.copy_number_head:
+            parser.error("--protomer-mw needs --copy-number-head.")
+        if lower_model.endswith((".joblib", ".pkl", ".onnx")):
+            parser.error("--protomer-mw needs a PyTorch U-Net checkpoint (.pt).")
 
     if lower_model.endswith((".joblib", ".pkl")):
         _run_joblib_descriptor_inference(
@@ -310,6 +385,8 @@ def main() -> None:
             origin_mask_radius=origin_mask_radius,
             d_min_hint=args.d_min_hint,
             use_gpu=args.gpu,
+            protomer_mw=args.protomer_mw,
+            copy_number_head=args.copy_number_head,
         )
         return
 
