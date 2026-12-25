@@ -20,6 +20,15 @@ Steps (run on the GPU server; only training and validation splits, never the tes
   python embedding_explorer.py html --build-dir training_runs/embedding_explorer \
       --out training_runs/embedding_explorer/embedding_explorer.html
 
+Placing new crystals on the maps (CPU is fine; --protomer-mw adds copy number and the head_context space):
+
+  python embedding_explorer.py place data.mtz --checkpoint training_runs/unet_xlarge/models/best_unet.pt \
+      --build-dir training_runs/embedding_explorer --protomer-mw 71623 --json placed.json --html placed.html
+
+It prints, per vector, the crystal's coordinates on each map, its nearest training/validation crystals in the full
+space, and how isolated it is (the percentile of its mean neighbour distance among the reference crystals; above
+99 is flagged as unusual). `html --placed placed.json` redraws a page with them marked.
+
 `build` writes, per vector, 2-D maps from PCA, PCA with the U-Net solvent prediction regressed out, UMAP and
 openTSNE, plus the 10 nearest neighbours in the full (standardised, cosine) space. It saves the fitted
 transforms (models.joblib) so new crystals can be placed later. `html` writes one self-contained page (plotly.js
@@ -288,7 +297,7 @@ def cmd_build(args: argparse.Namespace) -> None:
     out.mkdir(parents=True, exist_ok=True)
     summary: Dict[str, object] = {"n_crystals": len(names),
                                   "splits": {s: split.count(s) for s in sorted(set(split))},
-                                  "head": str(args.head), "vectors": {}}
+                                  "head": str(args.head), "embeddings": str(args.embeddings), "vectors": {}}
     models_all: Dict[str, object] = {}
     neighbours: Dict[str, np.ndarray] = {}
     for name in VECTORS:
@@ -309,6 +318,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         summary["vectors"][name] = s
         models_all[name] = models
     np.savez(out / "neighbours.npz", names=np.array(names), **neighbours)
+    np.savez(out / "head_context.npz", names=np.array(names), head_context=vectors["head_context"].astype(np.float16))
     joblib.dump(models_all, out / "models.joblib")
     with open(out / "explorer_table.tsv", "w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh, delimiter="\t")
@@ -379,6 +389,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
  <label>Find PDB ID</label><input id="find" placeholder="e.g. 1cx8, then Enter">
  <div class="note">Click a point to list its nearest neighbours in the full space (not the 2-D map). Links: add
   e.g. <code>#pdb=1cx8&amp;vec=encoder&amp;proj=tsne&amp;col=true_n</code> to the page URL.</div>
+ <div id="placed" class="note"></div>
  <div id="info"></div>
 </div>
 <div id="main"><div id="plot"><p style="padding:20px">Loading data ...</p></div></div>
@@ -393,7 +404,7 @@ async function loadPayload(){
  return JSON.parse(await new Response(stream).text());
 }
 (async () => {
-const {D, NB, META} = await loadPayload();
+const {D, NB, META, P = []} = await loadPayload();
 const N = D.pdb.length;
 const $ = id => document.getElementById(id);
 const VNOTE = {
@@ -407,7 +418,19 @@ for (const p of META.projections) $("proj").add(new Option(PNOTE[p], p));
 for (const [c, lab] of META.colour) $("col").add(new Option(lab, c));
 $("proj").value = "umap";
 const lower = D.pdb.map(s => s.toLowerCase());
-let selected = -1;
+let selected = -1, placedSel = -1;  // a reference crystal or a placed (new) crystal, never both
+if (P.length) $("placed").innerHTML = "<b>Placed crystals:</b> " +
+  P.map((p, k) => `<a href="#" data-k="${k}">${p.name}</a>`).join(", ");
+$("placed").addEventListener("click", e => { if (e.target.dataset.k) { e.preventDefault(); showPlaced(+e.target.dataset.k); } });
+function placedHover(k){
+ const p = P[k], cn = p.copy_number;
+ return `${p.name} (placed)<br>U-Net solvent: ${p.unet_pred.toFixed(2)}` + (cn ? `<br>N=${cn.n} (P=${cn.p.toFixed(3)})` : "");
+}
+function selection(vec){
+ if (selected >= 0) return {kind:"ref", nb: NB[`${vec}_idx`][selected]};
+ if (placedSel >= 0 && P[placedSel].vectors[vec]) return {kind:"placed", nb: P[placedSel].vectors[vec].idx};
+ return null;
+}
 
 function fmt(v){ return (v === null || v === "" || v === undefined) ? "–" : v; }
 function colourSpec(field){
@@ -451,10 +474,18 @@ function draw(){
      colorscale: spec.kind==="div" ? "RdBu" : "Viridis", reversescale: spec.kind==="div",
      colorbar:{title:{text:(spec.kind==="log"?"log10 ":"") + $("col").selectedOptions[0].text, side:"right"}, thickness:12}}});
  }
- if (selected >= 0) {
-  const nb = NB[`${vec}_idx`][selected];
+ const sel = selection(vec);
+ if (sel) {
+  const nb = sel.nb;
   traces.push({type:"scattergl", mode:"markers", name:"neighbours", x:nb.map(i=>X[i]), y:nb.map(i=>Y[i]),
    customdata:nb, text:nb.map(hover), hoverinfo:"text", marker:{size:9, color:"rgba(0,0,0,0)", line:{width:2, color:"#000"}}});
+ }
+ const ks = P.map((_, k) => k).filter(k => P[k].vectors[vec]);
+ if (ks.length) traces.push({type:"scattergl", mode:"markers", name:"placed crystals",
+   x:ks.map(k => P[k].vectors[vec].xy[proj][0]), y:ks.map(k => P[k].vectors[vec].xy[proj][1]),
+   customdata:ks.map(k => -(k + 1)), text:ks.map(placedHover), hoverinfo:"text",
+   marker:{size:16, symbol:"star", color:"#e000e0", line:{width:1, color:"#000"}}});
+ if (sel && sel.kind === "ref") {
   traces.push({type:"scattergl", mode:"markers", name:D.pdb[selected], x:[X[selected]], y:[Y[selected]],
    customdata:[selected], text:[hover(selected)], hoverinfo:"text", marker:{size:14, symbol:"x", color:"#d00"}});
  }
@@ -462,10 +493,39 @@ function draw(){
    xaxis:{zeroline:false}, yaxis:{zeroline:false}, uirevision: vec + proj}, {responsive:true});
 }
 
+const rcsb = p => `<a href="https://www.rcsb.org/structure/${p}" target="_blank">${p}</a>`;
+function neighbourRows(nb, dist, comp){
+ let h = `<table><tr><th>PDB</th><th>dist</th><th>N</th><th>solv</th><th>res</th><th>SG</th></tr>`;
+ nb.forEach((j, k) => {
+  const same = comp && D.component[j] === comp;
+  h += `<tr class="${same ? "same" : ""}"><td>${rcsb(D.pdb[j])}</td><td>${dist[k].toFixed(3)}</td><td>${D.true_n[j]}</td>
+    <td>${fmt(D.true_solvent[j])}</td><td>${fmt(D.resolution[j])}</td><td>${D.spacegroup[j]}</td></tr>`;
+ });
+ return h + "</table>";
+}
+function showPlaced(k){
+ placedSel = k; selected = -1;
+ const vec = $("vec").value, p = P[k], pv = p.vectors[vec], cn = p.copy_number;
+ let h = `<h4 style="margin:12px 0 4px">${p.name} (placed)</h4><table>
+   <tr><td>U-Net solvent</td><td>${p.unet_pred.toFixed(2)}</td></tr>`;
+ if (cn) h += `<tr><td>copy number</td><td>N=${cn.n} (P=${cn.p.toFixed(3)}; solvent ${cn.solvent.toFixed(1)}%)</td></tr>
+   <tr><td>runners-up</td><td>${cn.top.slice(1, 4).map(t => `N=${t[0]}: ${t[1].toFixed(3)}`).join(", ")}</td></tr>
+   <tr><td>consistency_z</td><td>${cn.consistency_z.toFixed(2)}</td></tr>`;
+ h += `</table>` + (p.note ? `<div class="note">${p.note}</div>` : "");
+ if (!pv) h += `<p class="note">Not placed in the ${vec} space: it needs --protomer-mw.</p>`;
+ else {
+  const agree = cn ? pv.idx.filter(j => D.true_n[j] === cn.n).length : null;
+  h += `<h4 style="margin:12px 0 4px">${pv.idx.length} nearest neighbours (${vec}, cosine)</h4>
+   <div class="note">Mean neighbour distance ${pv.mean_dist.toFixed(3)}; ${pv.isolation_pct.toFixed(0)}% of reference
+   crystals are closer to their own neighbours.${agree === null ? "" : ` ${agree}/${pv.idx.length} have the head's N.`}</div>` +
+   neighbourRows(pv.idx, pv.dist, null);
+ }
+ $("info").innerHTML = h;
+ draw();
+}
 function showInfo(i){
- selected = i;
+ selected = i; placedSel = -1;
  const vec = $("vec").value, nb = NB[`${vec}_idx`][i], dist = NB[`${vec}_dist`][i];
- const rcsb = p => `<a href="https://www.rcsb.org/structure/${p}" target="_blank">${p}</a>`;
  const agree = nb.filter(j => D.true_n[j] === D.true_n[i]).length;
  let h = `<h4 style="margin:12px 0 4px">${rcsb(D.pdb[i])} (${D.split[i]})</h4><table>`;
  for (const k of ["true_solvent","unet_pred","true_n","head_top_n","head_p_true","consistency_z","resolution",
@@ -473,17 +533,13 @@ function showInfo(i){
    h += `<tr><td>${k}</td><td>${fmt(D[k][i])}</td></tr>`;
  h += `</table><h4 style="margin:12px 0 4px">${nb.length} nearest neighbours (${vec}, cosine)</h4>
    <div class="note">${agree}/${nb.length} share its true N. Shaded rows share its sequence component.</div>
-   <table><tr><th>PDB</th><th>dist</th><th>N</th><th>solv</th><th>res</th><th>SG</th></tr>`;
- nb.forEach((j, k) => {
-  const same = D.component[j] && D.component[j] === D.component[i];
-  h += `<tr class="${same ? "same" : ""}"><td>${rcsb(D.pdb[j])}</td><td>${dist[k].toFixed(3)}</td><td>${D.true_n[j]}</td>
-    <td>${fmt(D.true_solvent[j])}</td><td>${fmt(D.resolution[j])}</td><td>${D.spacegroup[j]}</td></tr>`;
- });
- $("info").innerHTML = h + "</table>";
+`;
+ $("info").innerHTML = h + neighbourRows(nb, dist, D.component[i]);
  draw();
 }
 
-["vec","proj","col","split"].forEach(id => $(id).addEventListener("change", () => { selected >= 0 ? showInfo(selected) : draw(); }));
+["vec","proj","col","split"].forEach(id => $(id).addEventListener("change", () => {
+  placedSel >= 0 ? showPlaced(placedSel) : selected >= 0 ? showInfo(selected) : draw(); }));
 $("find").addEventListener("keydown", e => {
  if (e.key !== "Enter") return;
  const i = lower.indexOf($("find").value.trim().toLowerCase());
@@ -494,11 +550,167 @@ $("find").addEventListener("keydown", e => {
 const H = new URLSearchParams(location.hash.slice(1));
 for (const k of ["vec","proj","col","split"]) if (H.get(k) && [...$(k).options].some(o => o.value === H.get(k))) $(k).value = H.get(k);
 const hp = H.get("pdb") ? lower.indexOf(H.get("pdb").toLowerCase()) : -1;
-hp >= 0 ? showInfo(hp) : draw();
-$("plot").on("plotly_click", ev => { const i = ev.points[0].customdata; if (i !== undefined) showInfo(i); });
+hp >= 0 ? showInfo(hp) : (P.length ? showPlaced(0) : draw());
+$("plot").on("plotly_click", ev => {
+ const i = ev.points[0].customdata;
+ if (i !== undefined) i < 0 ? showPlaced(-i - 1) : showInfo(i);
+});
 })();
 </script></body></html>
 """
+
+
+# --------------------------------------------------------------------------------------------------------------
+# place
+# --------------------------------------------------------------------------------------------------------------
+
+def load_reference(build: Path, embeddings: Optional[str] = None) -> Tuple[List[str], Dict[str, np.ndarray]]:
+    """Reference crystal names (table order) and their full vectors, for neighbour search."""
+    names = [str(n) for n in np.load(build / "neighbours.npz")["names"]]
+    summary = json.loads((build / "summary.json").read_text())
+    e = np.load(embeddings or summary.get("embeddings") or build / "embeddings.npz")
+    pos = {str(n): i for i, n in enumerate(e["names"])}
+    order = np.array([pos[n] for n in names])
+    ref = {"fusion": e["fusion"][order], "encoder": e["encoder"][order]}
+    if (build / "head_context.npz").exists():
+        h = np.load(build / "head_context.npz")
+        if [str(n) for n in h["names"]] != names:
+            raise SystemExit("head_context.npz does not match the build's crystal order.")
+        ref["head_context"] = h["head_context"]
+    return names, ref
+
+
+def embed_queries(models: Dict[str, object], x: np.ndarray, pred: np.ndarray, ref: np.ndarray, k: int
+                  ) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray]:
+    """Map coordinates of new vectors with the build's fitted transforms, and their k nearest reference crystals."""
+    z = ((x - models["mean"]) / models["std"]).astype(np.float32)
+    pcs = models["pca"].transform(z).astype(np.float32)
+    z_ns = z - _solvent_basis(pred.astype(np.float32)) @ models["solvent_coef"]
+    coords = {"pca": pcs[:, :2], "pca_nosolv": models["pca_nosolv"].transform(z_ns),
+              "umap": models["umap"].transform(pcs), "tsne": np.asarray(models["tsne"].transform(pcs))}
+    zr = (ref.astype(np.float32) - models["mean"]) / models["std"]
+    zr /= np.linalg.norm(zr, axis=1, keepdims=True)
+    sim = (z / np.linalg.norm(z, axis=1, keepdims=True)) @ zr.T
+    idx = np.argsort(-sim, axis=1)[:, :k]
+    return coords, idx, 1.0 - np.take_along_axis(sim, idx, axis=1)
+
+
+def cmd_place(args: argparse.Namespace) -> None:
+    import joblib
+
+    from copy_number import CopyNumberPredictor, _load_unet, attach_feature_hook
+    from patterson import DEFAULT_D_MIN, DEFAULT_GRID_SIZE, DEFAULT_GRID_SPACING, DEFAULT_ORIGIN_MASK_RADIUS
+    from predict_solvent_content import parse_input_with_metadata
+
+    build = Path(args.build_dir)
+    summary = json.loads((build / "summary.json").read_text())
+    device = torch.device("cuda" if (args.gpu and torch.cuda.is_available()) else "cpu")
+    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    grid = int(ckpt.get("grid_size", DEFAULT_GRID_SIZE[0]))
+    model = _load_unet(args.checkpoint, device)
+    hidden = attach_feature_hook(model)
+    model.fusion_head.vol_norm.register_forward_hook(lambda _m, _i, out: hidden.__setitem__("enc", out))
+    predictor, srf_calc = None, None
+    if args.protomer_mw is not None:
+        if args.protomer_mw <= 0:
+            raise SystemExit("--protomer-mw must be positive (Da).")
+        predictor = CopyNumberPredictor(args.head or summary["head"], device)
+        if predictor.needs_srf:
+            from srf import SelfRotationFunction
+
+            srf_calc = SelfRotationFunction(device, grid_size=grid, grid_spacing=DEFAULT_GRID_SPACING)
+
+    queries: List[dict] = []
+    for item in [x for path in args.inputs for x in parse_input_with_metadata(
+            path, grid_size=(grid, grid, grid), grid_spacing=DEFAULT_GRID_SPACING, d_min=DEFAULT_D_MIN,
+            origin_mask_radius=DEFAULT_ORIGIN_MASK_RADIUS, d_min_hint=args.d_min_hint, with_result=True)]:
+        name, vol, meta, res = item
+        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16,
+                                             enabled=device.type == "cuda"):
+            out = model(torch.from_numpy(vol).to(device), torch.from_numpy(meta).to(device))
+        q = {"name": name, "unet_pred": float(out.float().cpu().numpy().ravel()[0]) * 100.0,
+             "fusion": hidden["h"][0].float().cpu().numpy(), "encoder": hidden["enc"][0].float().cpu().numpy(),
+             "head_context": None, "copy_number": None, "note": ""}
+        if predictor is not None:
+            d_res = res.native_d_min if math.isfinite(res.native_d_min) else (args.d_min_hint or float("nan"))
+            missing = [label for label, ok in (
+                ("ASU volume", math.isfinite(res.asu_volume) and res.asu_volume > 0),
+                ("resolution (pass --d-min-hint)", math.isfinite(d_res)),
+                ("space group", res.point_group_order > 0),
+                ("unit cell", res.unit_cell is not None or srf_calc is None)) if not ok]
+            if missing:
+                q["note"] = f"Copy number and head_context not computed: the input lacks {', '.join(missing)}."
+            else:
+                srf_feats = (srf_calc.features(res.array, res.unit_cell, res.spacegroup_hm, res.origin_to_sigma)
+                             if srf_calc is not None else None)
+                cn_args = (q["fusion"], q["unet_pred"], args.protomer_mw, res.asu_volume, d_res,
+                           res.point_group_order, srf_feats)
+                r = predictor.predict(*cn_args)
+                n, pn, sn = r["candidates"][0]
+                q["copy_number"] = {"n": n, "p": pn, "solvent": sn, "consistency_z": r["consistency_z"],
+                                    "top": [list(c) for c in r["candidates"][:5]]}
+                q["head_context"] = predictor.context(*cn_args)
+        queries.append(q)
+    if not queries:
+        raise SystemExit("No input crystals.")
+
+    print(f"Loading the fitted maps from {build / 'models.joblib'} ...", flush=True)
+    models = joblib.load(build / "models.joblib")
+    names, ref = load_reference(build, args.embeddings)
+    table = {}
+    with open(build / "explorer_table.tsv", encoding="utf-8") as fh:
+        for r in csv.DictReader(fh, delimiter="	"):
+            for c in ("pdb", "true_n", "true_solvent", "resolution", "spacegroup", *(f"{v}_knn_dist" for v in VECTORS)):
+                table.setdefault(c, []).append(r[c])
+    for q in queries:
+        q["vectors"] = {}
+    for v in VECTORS:
+        have = [q for q in queries if q[v] is not None]
+        if not have or v not in ref:
+            continue
+        x = np.stack([q[v] for q in have])
+        pred = np.array([q["unet_pred"] for q in have])
+        # Isolation always uses N_NEIGHBOURS, to match the reference crystals' own mean neighbour distances.
+        coords, idx, dist = embed_queries(models[v], x, pred, ref[v], max(args.neighbours, N_NEIGHBOURS))
+        ref_dist = np.array([float(d) for d in table[f"{v}_knn_dist"]])
+        for k, q in enumerate(have):
+            mean_d = float(dist[k, :N_NEIGHBOURS].mean())
+            q["vectors"][v] = {"xy": {p: [round(float(c), 3) for c in coords[p][k]] for p in PROJECTIONS},
+                               "idx": idx[k, :args.neighbours].tolist(),
+                               "dist": [round(float(d), 4) for d in dist[k, :args.neighbours]],
+                               "mean_dist": round(mean_d, 4),
+                               "isolation_pct": round(float((ref_dist < mean_d).mean() * 100.0), 1)}
+
+    placed = []
+    for q in queries:
+        stem = q["name"].split(".")[0].lower()
+        print(f"\n{q['name']}: U-Net solvent {q['unet_pred']:.2f}%")
+        cn = q["copy_number"]
+        if cn:
+            alt = ", ".join(f"N={n}: {p:.3f}" for n, p, _ in cn["top"][1:4] if p >= 0.01)
+            print(f"  copy number: N={cn['n']} (P={cn['p']:.3f}; solvent at N={cn['n']}: {cn['solvent']:.1f}%)"
+                  + (f"  [{alt}]" if alt else "") + f"  consistency_z {cn['consistency_z']:.2f}")
+        if q["note"]:
+            print(f"  {q['note']}")
+        for v, pv in q["vectors"].items():
+            flag = "  -- unusual: further from the reference crystals than 99% of them are" \
+                if pv["isolation_pct"] > 99 else ""
+            xy = "  ".join(f"{p} ({pv['xy'][p][0]:.2f}, {pv['xy'][p][1]:.2f})" for p in PROJECTIONS)
+            print(f"  [{v}] mean neighbour distance {pv['mean_dist']:.3f} (isolation percentile "
+                  f"{pv['isolation_pct']:.0f}){flag}\n    {xy}")
+            print("    PDB    dist    N   solvent  res   space group")
+            for j, d in zip(pv["idx"], pv["dist"]):
+                same = "  (this entry)" if table["pdb"][j].lower() == stem else ""
+                print(f"    {table['pdb'][j]:<6} {d:.4f} {table['true_n'][j]:>3}  {table['true_solvent'][j]:>7}  "
+                      f"{table['resolution'][j]:>4}  {table['spacegroup'][j]}{same}")
+        placed.append({k: q[k] for k in ("name", "unet_pred", "copy_number", "note", "vectors")})
+    if args.json:
+        Path(args.json).write_text(json.dumps(placed, indent=1))
+        print(f"\nWrote {args.json}")
+    if args.html:
+        page = build_page(build, placed)
+        Path(args.html).write_text(page, encoding="utf-8")
+        print(f"Wrote {args.html} ({len(page) / 1e6:.1f} MB)")
 
 
 def _json_value(v: str):
@@ -513,10 +725,10 @@ def _json_value(v: str):
     return int(f) if f.is_integer() and "." not in v else round(f, 4)
 
 
-def cmd_html(args: argparse.Namespace) -> None:
+def build_page(build: Path, placed: Optional[List[dict]] = None) -> str:
+    """The explorer page for a build directory, optionally with placed (new) crystals marked."""
     from plotly.offline import get_plotlyjs
 
-    build = Path(args.build_dir)
     with open(build / "explorer_table.tsv", encoding="utf-8") as fh:
         reader = csv.reader(fh, delimiter="\t")
         cols = next(reader)
@@ -530,11 +742,17 @@ def cmd_html(args: argparse.Namespace) -> None:
     counts = ", ".join(f"{n:,} {s}" for s, n in summary["splits"].items())
     meta = {"vectors": list(VECTORS), "projections": list(PROJECTIONS), "colour": COLOUR_FIELDS,
             "hover": HOVER_FIELDS, "summary": summary}
-    blob = json.dumps({"D": data, "NB": neighbours, "META": meta}, separators=(",", ":")).encode()
+    blob = json.dumps({"D": data, "NB": neighbours, "META": meta, "P": placed or []}, separators=(",", ":")).encode()
     payload = base64.b64encode(gzip.compress(blob, compresslevel=9)).decode("ascii")
     page = (HTML_TEMPLATE.replace("__PLOTLY__", get_plotlyjs())
             .replace("__COUNTS__", f"{summary['n_crystals']:,} crystals ({counts})")
             .replace("__PAYLOAD__", payload))
+    return page
+
+
+def cmd_html(args: argparse.Namespace) -> None:
+    placed = json.loads(Path(args.placed).read_text()) if args.placed else None
+    page = build_page(Path(args.build_dir), placed)
     Path(args.out).write_text(page, encoding="utf-8")
     print(f"Wrote {args.out} ({len(page) / 1e6:.1f} MB)")
 
@@ -568,7 +786,24 @@ def main() -> None:
     h = sub.add_parser("html", help="Write the self-contained interactive explorer page.")
     h.add_argument("--build-dir", required=True)
     h.add_argument("--out", required=True)
+    h.add_argument("--placed", help="JSON written by 'place --json': mark those crystals on the page.")
     h.set_defaults(func=cmd_html)
+
+    q = sub.add_parser("place", help="Place new crystals (.mtz, .cif, .map, or a .txt list) on the maps and list "
+                                     "their nearest training/validation crystals.")
+    q.add_argument("inputs", nargs="+", help="Structure-factor or map files, or .txt files listing them.")
+    q.add_argument("--checkpoint", required=True, help="The U-Net checkpoint the build was made with.")
+    q.add_argument("--build-dir", required=True, help="Output directory of 'build'.")
+    q.add_argument("--protomer-mw", type=float,
+                   help="Protomer (or one-complex) MW in Da: enables copy number and the head_context space.")
+    q.add_argument("--head", help="Copy-number head (default: the one the build used).")
+    q.add_argument("--embeddings", help="Reference embeddings (default: the ones the build used).")
+    q.add_argument("--d-min-hint", type=float, help="Resolution (A) if the input does not carry it.")
+    q.add_argument("--neighbours", type=int, default=N_NEIGHBOURS)
+    q.add_argument("--gpu", action="store_true")
+    q.add_argument("--json", help="Write the placements here (reusable with 'html --placed').")
+    q.add_argument("--html", help="Write an explorer page with these crystals marked.")
+    q.set_defaults(func=cmd_place)
 
     args = p.parse_args()
     args.func(args)

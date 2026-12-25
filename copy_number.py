@@ -466,13 +466,8 @@ class CopyNumberPredictor:
     def needs_srf(self) -> bool:
         return bool(self.srf_columns)
 
-    @torch.no_grad()
-    def predict(self, features, unet_solvent_pct: float, protomer_mw: float, asu_volume: float, d_min: float,
-                point_group_order: float, srf_features: Optional[Dict[str, float]] = None) -> Dict[str, object]:
-        """
-        `features`: the U-Net's penultimate activations for this crystal (see `attach_feature_hook`).
-        Returns {"candidates": [(N, P(N), implied solvent %), ...] sorted by P(N), "consistency_z": float}.
-        """
+    def _inputs(self, features, unet_solvent_pct: float, protomer_mw: float, asu_volume: float, d_min: float,
+                point_group_order: float, srf_features: Optional[Dict[str, float]]):
         f = torch.as_tensor(np.asarray(features, dtype=np.float32).reshape(1, -1), device=self.device)
         if f.shape[1] != self.feat_dim:
             raise ValueError(f"U-Net features have {f.shape[1]} dims; the head expects {self.feat_dim}. "
@@ -489,6 +484,25 @@ class CopyNumberPredictor:
         args = (f, torch.tensor([unet_solvent_pct], dtype=torch.float32, device=self.device),
                 torch.tensor([fpc], dtype=torch.float32, device=self.device),
                 torch.from_numpy(scalars.astype(np.float32)).to(self.device), torch.from_numpy(srf).to(self.device))
+        return args
+
+    @torch.no_grad()
+    def context(self, features, unet_solvent_pct: float, protomer_mw: float, asu_volume: float, d_min: float,
+                point_group_order: float, srf_features: Optional[Dict[str, float]] = None) -> np.ndarray:
+        """The head's crystal-level context vector, per-seed vectors concatenated (used by embedding_explorer)."""
+        f, pred, _fpc, scalars, srf = self._inputs(features, unet_solvent_pct, protomer_mw, asu_volume, d_min,
+                                                   point_group_order, srf_features)
+        return torch.cat([h.encode_context(f, pred, scalars, srf) for h in self.heads], dim=1)[0].cpu().numpy()
+
+    @torch.no_grad()
+    def predict(self, features, unet_solvent_pct: float, protomer_mw: float, asu_volume: float, d_min: float,
+                point_group_order: float, srf_features: Optional[Dict[str, float]] = None) -> Dict[str, object]:
+        """
+        `features`: the U-Net's penultimate activations for this crystal (see `attach_feature_hook`).
+        Returns {"candidates": [(N, P(N), implied solvent %), ...] sorted by P(N), "consistency_z": float}.
+        """
+        args = self._inputs(features, unet_solvent_pct, protomer_mw, asu_volume, d_min, point_group_order,
+                            srf_features)
         p = None
         for h in self.heads:
             logits, s, valid = h(*args)
