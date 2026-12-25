@@ -1,0 +1,58 @@
+{
+  "n_crystals": 65338,
+  "splits": {
+    "training": 58078,
+    "validation": 7260
+  },
+  "head": "training_runs/copy_number/head_valstop_nearint_srf_mwnoise.pt",
+  "vectors": {
+    "fusion": {
+      "dim": 256,
+      "pca_explained_2": 0.7949162721633911,
+      "pca_explained_50": 0.9978980422019958,
+      "pca_nosolv_explained_2": 0.5409061312675476,
+      "solvent_r2": 0.7191237211227417,
+      "trustworthiness_k10": {
+        "pca": 0.9392010512589026,
+        "pca_nosolv": 0.6116744227104023,
+        "umap": 0.9447818677901495,
+        "tsne": 0.982294793860969
+      },
+      "knn_same_n": 0.4116792678074015,
+      "knn_same_component": 0.011180323854418563,
+      "knn_same_spacegroup": 0.31359239646147724
+    },
+    "encoder": {
+      "dim": 2048,
+      "pca_explained_2": 0.8346965909004211,
+      "pca_explained_50": 0.980548620223999,
+      "pca_nosolv_explained_2": 0.8179919719696045,
+      "solvent_r2": 0.18056845664978027,
+      "trustworthiness_k10": {
+        "pca": 0.9540654829972917,
+        "pca_nosolv": 0.8093940014043535,
+        "umap": 0.9585329240646002,
+        "tsne": 0.981229824455813
+      },
+      "knn_same_n": 0.367720162845511,
+      "knn_same_component": 0.012271572438703358,
+      "knn_same_spacegroup": 0.18536227004193578
+    },
+    "head_context": {
+      "dim": 640,
+      "pca_explained_2": 0.2698230445384979,
+      "pca_explained_50": 0.9197357296943665,
+      "pca_nosolv_explained_2": 0.2881848216056824,
+      "solvent_r2": 0.13946175575256348,
+      "trustworthiness_k10": {
+        "pca": 0.7722702457618618,
+        "pca_nosolv": 0.7416599538569566,
+        "umap": 0.8838252703380479,
+        "tsne": 0.9627868592637175
+      },
+      "knn_same_n": 0.4875524197251217,
+      "knn_same_component": 0.012660320181211547,
+      "knn_same_spacegroup": 0.33025039027824543
+    }
+  }
+}

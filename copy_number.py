@@ -270,18 +270,22 @@ class CopyNumberHead(nn.Module):
         # N = 1 always stays a candidate, so an overstated MW cannot leave a crystal with none.
         return s, (s >= MIN_CANDIDATE_SOLVENT) | (n[None, :] == 1)
 
-    def forward(self, feats: torch.Tensor, pred: torch.Tensor, frac_per_copy: torch.Tensor,
-                scalars: torch.Tensor, srf: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns (logits [B, MAX_N] with invalid candidates at -inf, implied solvent s(N), valid mask)."""
-        b = feats.shape[0]
+    def encode_context(self, feats: torch.Tensor, pred: torch.Tensor, scalars: torch.Tensor,
+                       srf: torch.Tensor) -> torch.Tensor:
+        """The crystal-level context vector [B, hidden] that every candidate's score is conditioned on."""
         f = (feats.float() - self.feat_mean) / self.feat_std
         sc = torch.cat([pred[:, None] / 100.0, scalars], dim=1)
         if self.n_srf:
             present = torch.isfinite(srf)
             z = torch.where(present, (srf - self.srf_mean) / self.srf_std, torch.zeros_like(srf)).clamp(-8, 8)
-            ctx = self.context(torch.cat([f, sc, z, present.float()], dim=1))
-        else:
-            ctx = self.context(torch.cat([f, sc], dim=1))
+            return self.context(torch.cat([f, sc, z, present.float()], dim=1))
+        return self.context(torch.cat([f, sc], dim=1))
+
+    def forward(self, feats: torch.Tensor, pred: torch.Tensor, frac_per_copy: torch.Tensor,
+                scalars: torch.Tensor, srf: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns (logits [B, MAX_N] with invalid candidates at -inf, implied solvent s(N), valid mask)."""
+        b = feats.shape[0]
+        ctx = self.encode_context(feats, pred, scalars, srf)
 
         s, valid = self.candidate_solvent(frac_per_copy)
         n = torch.arange(1, MAX_N + 1, device=feats.device, dtype=torch.float32)
