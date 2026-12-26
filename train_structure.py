@@ -24,6 +24,13 @@ is refused.
 
 `extract` writes, per crystal, the 256-d embedding and the predicted labels (in label units), for
 embedding_benchmark.py (--extra-space) and embedding_explorer.py.
+
+--profiles shell_profiles.npz adds a second input: the shell-averaged intensity profile (shell_profiles.py), which
+the E^2-normalised maps lack and which carries most of the secondary-structure signal. It is standardised on the
+training split (missing bins -> 0 plus a missing-bin indicator), encoded by a small MLP and concatenated with the
+pooled map features before the head. During training the whole profile is dropped for a fraction of samples
+(--profile-dropout) so that the map branch keeps learning. A model trained with --profiles needs the same file
+for extract.
 """
 
 from __future__ import annotations
@@ -91,7 +98,7 @@ class StructureNet(nn.Module):
     """Solvent U-Net trunk (no metadata) + an embedding layer + one regression output per label."""
 
     def __init__(self, model_config: Optional[dict], n_targets: int, embed_dim: int = 256,
-                 dropout: float = 0.1) -> None:
+                 dropout: float = 0.1, profile_dim: int = 0, profile_embed: int = 256) -> None:
         super().__init__()
         from usolv import build_unet
 
@@ -100,8 +107,15 @@ class StructureNet(nn.Module):
         del trunk.fusion_head
         self.trunk = trunk
         self.model_config = model_config
+        self.profile_dim = profile_dim
+        if profile_dim:
+            self.profile_enc = nn.Sequential(
+                nn.Linear(profile_dim, profile_embed), nn.LayerNorm(profile_embed), nn.SiLU(), nn.Dropout(dropout),
+                nn.Linear(profile_embed, profile_embed), nn.LayerNorm(profile_embed), nn.SiLU())
+        self.vol_norm = nn.LayerNorm(vol_dim)
+        in_dim = vol_dim + (profile_embed if profile_dim else 0)
         self.head = nn.Sequential(
-            nn.LayerNorm(vol_dim), nn.Linear(vol_dim, 512), nn.LayerNorm(512), nn.SiLU(), nn.Dropout(dropout),
+            nn.Linear(in_dim, 512), nn.LayerNorm(512), nn.SiLU(), nn.Dropout(dropout),
             nn.Linear(512, embed_dim), nn.LayerNorm(embed_dim), nn.SiLU(),
         )
         self.out = nn.Linear(embed_dim, n_targets)
@@ -118,8 +132,15 @@ class StructureNet(nn.Module):
         x = t.resnet_se_downsample2(t.resnet_se_downsample1(x))
         return torch.cat([t.contrast_pool(x), radial], dim=1)
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        emb = self.head(self.pooled(x).float())
+    def forward(self, x: torch.Tensor, profile: Optional[torch.Tensor] = None,
+                profile_keep: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+        h = self.vol_norm(self.pooled(x).float())
+        if self.profile_dim:
+            ph = self.profile_enc(profile.float())
+            if profile_keep is not None:  # profile dropout: the branch's output is zeroed for dropped samples
+                ph = ph * profile_keep[:, None]
+            h = torch.cat([h, ph], dim=1)
+        emb = self.head(h)
         return self.out(emb), emb
 
 
@@ -133,10 +154,31 @@ def load_trunk_from_solvent(model: StructureNet, checkpoint: str) -> int:
     return len(trunk_state)
 
 
+def load_profiles(path: str, names: Sequence[str], key: str) -> np.ndarray:
+    """Raw profiles [n, bins] for the given crystals, NaN where a bin (or the crystal) is missing."""
+    z = np.load(path)
+    pos = {str(n).lower(): i for i, n in enumerate(z["names"])}
+    prof = z[key].astype(np.float32)
+    out = np.full((len(names), prof.shape[1]), np.nan, dtype=np.float32)
+    have = [i for i, n in enumerate(names) if n.lower() in pos]
+    out[have] = prof[[pos[names[i].lower()] for i in have]]
+    print(f"Profiles '{key}' from {path}: {len(have)}/{len(names)} crystals", flush=True)
+    return out
+
+
+def prep_profiles(raw: np.ndarray, mean: np.ndarray, std: np.ndarray) -> np.ndarray:
+    """Standardised profile with missing bins set to 0, followed by the missing-bin indicators."""
+    miss = ~np.isfinite(raw)
+    z = np.where(miss, 0.0, (raw - mean) / std)
+    return np.concatenate([z, miss], axis=1).astype(np.float32)
+
+
 class StructureMaps(Dataset):
-    def __init__(self, paths: Sequence[str], targets: np.ndarray, weights: np.ndarray, augment: bool) -> None:
+    def __init__(self, paths: Sequence[str], targets: np.ndarray, weights: np.ndarray, augment: bool,
+                 profiles: Optional[np.ndarray] = None) -> None:
         self.paths, self.targets, self.weights, self.augment = list(paths), targets.astype(np.float32), \
             weights.astype(np.float32), augment
+        self.profiles = profiles if profiles is not None else np.zeros((len(self.paths), 0), np.float32)
 
     def __len__(self) -> int:
         return len(self.paths)
@@ -148,7 +190,7 @@ class StructureMaps(Dataset):
         if self.augment:
             arr = augment_patterson_3d(arr)
         return torch.from_numpy(np.ascontiguousarray(arr)[None]), torch.from_numpy(self.targets[i]), \
-            torch.tensor(self.weights[i])
+            torch.tensor(self.weights[i]), torch.from_numpy(self.profiles[i])
 
 
 def masked_huber(pred: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, delta: float) -> torch.Tensor:
@@ -192,6 +234,17 @@ def cmd_train(args: argparse.Namespace) -> None:
 
         weights = np.asarray(family_weights(tr_names, Path(args.family_weights), args.family_weight_power))
         weights = weights / weights.mean()
+    tr_prof = va_prof = None
+    prof_meta: dict = {}
+    if args.profiles:
+        tr_raw = load_profiles(args.profiles, tr_names, args.profile_key)
+        va_raw = load_profiles(args.profiles, va_names, args.profile_key)
+        p_mean, p_std = np.nanmean(tr_raw, axis=0), np.nanstd(tr_raw, axis=0)
+        p_mean[~np.isfinite(p_mean)] = 0.0
+        p_std[~np.isfinite(p_std) | (p_std < 1e-6)] = 1.0
+        tr_prof, va_prof = prep_profiles(tr_raw, p_mean, p_std), prep_profiles(va_raw, p_mean, p_std)
+        prof_meta = {"profile_key": args.profile_key, "profile_mean": p_mean.tolist(), "profile_std": p_std.tolist(),
+                     "profile_dim": int(tr_prof.shape[1])}
     print(f"Training {len(tr_names)} maps, validation {len(va_names)}; labels present: "
           + ", ".join(f"{c} {np.isfinite(tr_y[:, j]).mean():.1%}" for j, (c, _) in enumerate(TARGETS)), flush=True)
 
@@ -200,22 +253,26 @@ def cmd_train(args: argparse.Namespace) -> None:
         init_cfg = torch.load(args.init, map_location="cpu", weights_only=True).get("model_config")
         if init_cfg is not None and dict(init_cfg) != config:
             raise SystemExit(f"--init is a U-Net with config {init_cfg}, not '{args.model_size}'.")
-    model = StructureNet(config, len(TARGETS), embed_dim=args.embed_dim, dropout=args.dropout)
+    model = StructureNet(config, len(TARGETS), embed_dim=args.embed_dim, dropout=args.dropout,
+                         profile_dim=prof_meta.get("profile_dim", 0))
     if args.init:
         n = load_trunk_from_solvent(model, args.init)
         print(f"Trunk initialised from {args.init} ({n} tensors)", flush=True)
     model = model.to(device)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
-    print(f"StructureNet '{args.model_size}': {n_params:.1f}M parameters, no metadata input", flush=True)
+    print(f"StructureNet '{args.model_size}': {n_params:.1f}M parameters, no metadata input"
+          + (f", intensity-profile branch ({prof_meta['profile_dim']} inputs, dropout {args.profile_dropout})"
+             if prof_meta else ""), flush=True)
 
-    tr_dl = DataLoader(StructureMaps(tr_paths, tr_z, weights, augment=True), batch_size=args.batch_size,
+    tr_dl = DataLoader(StructureMaps(tr_paths, tr_z, weights, augment=True, profiles=tr_prof), batch_size=args.batch_size,
                        shuffle=True, num_workers=args.workers, pin_memory=True, persistent_workers=True,
                        drop_last=True)
-    va_dl = DataLoader(StructureMaps(va_paths, va_z, np.ones(len(va_names)), augment=False),
+    va_dl = DataLoader(StructureMaps(va_paths, va_z, np.ones(len(va_names)), augment=False, profiles=va_prof),
                        batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True,
                        persistent_workers=True)
     trunk_params = list(model.trunk.parameters())
-    head_params = list(model.head.parameters()) + list(model.out.parameters())
+    trunk_ids = {id(q) for q in trunk_params}
+    head_params = [q for q in model.parameters() if id(q) not in trunk_ids]
     opt = torch.optim.AdamW([{"params": trunk_params, "lr": args.lr * args.trunk_lr_scale},
                              {"params": head_params, "lr": args.lr}], weight_decay=args.weight_decay)
     sched = _build_warmup_cosine_scheduler(opt, total_epochs=args.epochs, warmup_epochs=args.warmup_epochs)
@@ -227,10 +284,12 @@ def cmd_train(args: argparse.Namespace) -> None:
         t0 = time.time()
         model.train()
         losses = []
-        for vol, z, w in tr_dl:
+        for vol, z, w, prof in tr_dl:
             vol, z, w = vol.to(device, non_blocking=True), z.to(device, non_blocking=True), w.to(device)
+            prof = prof.to(device)
+            keep = (torch.rand(len(vol), device=device) >= args.profile_dropout).float() if prof_meta else None
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
-                pred, _ = model(vol)
+                pred, _ = model(vol, prof, keep)
             loss = masked_huber(pred, z, w, args.huber_delta)
             if not torch.isfinite(loss):
                 continue
@@ -246,9 +305,9 @@ def cmd_train(args: argparse.Namespace) -> None:
         eval_model.eval()
         preds = []
         with torch.no_grad():
-            for vol, _z, _w in va_dl:
+            for vol, _z, _w, prof in va_dl:
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
-                    p, _ = eval_model(vol.to(device, non_blocking=True))
+                    p, _ = eval_model(vol.to(device, non_blocking=True), prof.to(device))
                 preds.append(p.float().cpu().numpy())
         va_pred = np.concatenate(preds) * std + mean
         r2 = r2_per_target(va_pred, va_y)
@@ -259,7 +318,8 @@ def cmd_train(args: argparse.Namespace) -> None:
             torch.save({"state_dict": eval_model.state_dict(), "model_config": config, "targets": list(TARGETS),
                         "target_mean": mean.tolist(), "target_std": std.tolist(), "embed_dim": args.embed_dim,
                         "dropout": args.dropout, "epoch": epoch, "val_mean_r2": score,
-                        "val_r2": dict(zip([c for c, _ in TARGETS], r2.tolist())), "init": args.init},
+                        "val_r2": dict(zip([c for c, _ in TARGETS], r2.tolist())), "init": args.init,
+                        **prof_meta},
                        out / "best_structure.pt")
         torch.save({"state_dict": model.state_dict(), "optimizer": opt.state_dict(), "epoch": epoch,
                     **({"ema": ema.state_dict()} if ema is not None else {})}, out / "last_structure.pt")
@@ -275,8 +335,13 @@ def cmd_train(args: argparse.Namespace) -> None:
 def load_structure_model(checkpoint: str, device: torch.device) -> Tuple[StructureNet, dict]:
     ckpt = torch.load(checkpoint, map_location="cpu", weights_only=True)
     model = StructureNet(ckpt["model_config"], len(ckpt["targets"]), embed_dim=ckpt["embed_dim"],
-                         dropout=ckpt["dropout"])
-    model.load_state_dict(ckpt["state_dict"])
+                         dropout=ckpt["dropout"], profile_dim=ckpt.get("profile_dim", 0))
+    state = dict(ckpt["state_dict"])
+    if "vol_norm.weight" not in state:  # checkpoints from before the profile branch kept this LayerNorm as head.0
+        state = {("vol_norm." + k[len("head.0."):] if k.startswith("head.0.") else
+                  f"head.{int(k.split('.')[1]) - 1}." + k.split(".", 2)[2] if k.startswith("head.") else k): v
+                 for k, v in state.items()}
+    model.load_state_dict(state)
     return model.to(device).eval(), ckpt
 
 
@@ -291,13 +356,20 @@ def cmd_extract(args: argparse.Namespace) -> None:
         names += n
         paths += p
         splits += [Path(s).stem.replace("_data", "")] * len(n)
-    dl = DataLoader(StructureMaps(paths, np.zeros((len(paths), len(TARGETS))), np.ones(len(paths)), augment=False),
+    prof = None
+    if ckpt.get("profile_dim"):
+        if not args.profiles:
+            raise SystemExit("This model has an intensity-profile branch: give --profiles shell_profiles.npz.")
+        prof = prep_profiles(load_profiles(args.profiles, names, ckpt["profile_key"]),
+                             np.array(ckpt["profile_mean"], np.float32), np.array(ckpt["profile_std"], np.float32))
+    dl = DataLoader(StructureMaps(paths, np.zeros((len(paths), len(TARGETS))), np.ones(len(paths)), augment=False,
+                                  profiles=prof),
                     batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
     embs, preds = [], []
     with torch.no_grad():
-        for k, (vol, _z, _w) in enumerate(dl):
+        for k, (vol, _z, _w, pr) in enumerate(dl):
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                p, e = model(vol.to(device, non_blocking=True))
+                p, e = model(vol.to(device, non_blocking=True), pr.to(device))
             embs.append(e.float().cpu().numpy().astype(np.float16))
             preds.append(p.float().cpu().numpy() * std + mean)
             if k % 200 == 0:
@@ -333,6 +405,10 @@ def main() -> None:
     t.add_argument("--embed-dim", type=int, default=256)
     t.add_argument("--dropout", type=float, default=0.1)
     t.add_argument("--workers", type=int, default=16)
+    t.add_argument("--profiles", help="shell_profiles.py output: add the intensity-profile input branch.")
+    t.add_argument("--profile-key", default="shell_profile", help="Which profile in --profiles.")
+    t.add_argument("--profile-dropout", type=float, default=0.2,
+                   help="Fraction of training samples whose profile branch is zeroed.")
     t.set_defaults(func=cmd_train)
     e = sub.add_parser("extract")
     e.add_argument("--checkpoint", required=True)
@@ -341,6 +417,7 @@ def main() -> None:
     e.add_argument("--out", required=True)
     e.add_argument("--batch-size", type=int, default=16)
     e.add_argument("--workers", type=int, default=16)
+    e.add_argument("--profiles", help="shell_profiles.py output; required for a model with a profile branch.")
     e.set_defaults(func=cmd_extract)
     args = p.parse_args()
     args.func(args)
