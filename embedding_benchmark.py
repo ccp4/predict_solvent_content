@@ -223,8 +223,13 @@ def cmd_probe(args: argparse.Namespace) -> None:
 
     feature_sets = {s: _prep(data.vectors[s], data.train) for s in (*SPACES, *data.extra)}
     feature_sets["encoder+metadata"] = np.concatenate([feature_sets["encoder"], feature_sets["metadata"]], axis=1)
+    for spec in args.combine or []:
+        name, parts = spec.split("=", 1)
+        feature_sets[name] = np.concatenate([feature_sets[q] for q in parts.split("+")], axis=1)
     rows = []
     for t, kind, tr in TARGETS:
+        if args.targets and t not in args.targets:
+            continue
         y, ok = data.target(t, kind, tr)
         if kind == "reg":
             mu, sd = y[fit & ok].mean(), y[fit & ok].std()
@@ -415,6 +420,10 @@ def main() -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
     for name, func in (("probe", cmd_probe), ("retrieval", cmd_retrieval)):
         s = sub.add_parser(name)
+        if name == "probe":
+            s.add_argument("--targets", nargs="+", help="Only these targets (default: all).")
+            s.add_argument("--combine", action="append",
+                           help="NAME=a+b: also probe the concatenation of feature sets a and b. Repeatable.")
         s.add_argument("--explorer-dir", required=True, help="Output of embedding_explorer.py build.")
         s.add_argument("--labels", required=True, help="structure_labels.py output (with its .chains.npz).")
         s.add_argument("--crystals", required=True, help="results.tsv")
