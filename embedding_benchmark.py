@@ -13,7 +13,9 @@ What do the learned Patterson embeddings already encode, and how useful are thei
              the TM-score between each query's largest chain and those of its neighbours. Baselines: random
              training crystals and the metadata space; plus an equal-weight combination of the three vectors, and
              an upper-bound "oracle" space built from the true secondary-structure and shape labels (what a perfect
-             secondary-structure + shape model could retrieve).
+             secondary-structure + shape model could retrieve). --combine adds equal-weight combinations of
+             spaces; --predicted-labels adds the practical version of the oracle: the labels are predicted for
+             each query from map-derived features and the training crystals are searched by their true labels.
 
 Never reads the test split.
 
@@ -210,13 +212,23 @@ def train_probe(x_tr, y_tr, x_ho, y_ho, kind: str, n_out: int, mlp: bool, device
     return model.eval()
 
 
-def cmd_probe(args: argparse.Namespace) -> None:
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    data = Data(args)
+def _holdout(data: "Data") -> np.ndarray:
+    """10% of training sequence components, held out of probe fitting for early stopping."""
     rng = np.random.default_rng(12345)
     comps = np.unique(data.component[data.train])
     ho_comps = set(rng.choice(comps, size=int(0.1 * len(comps)), replace=False).tolist())
-    holdout = data.train & np.array([c in ho_comps for c in data.component])
+    return data.train & np.array([c in ho_comps for c in data.component])
+
+
+def _features(data: "Data", spec: str) -> np.ndarray:
+    """Concatenation of the standardised feature sets named in 'a+b+...'."""
+    return np.concatenate([_prep(data.vectors[q], data.train) for q in spec.split("+")], axis=1)
+
+
+def cmd_probe(args: argparse.Namespace) -> None:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    data = Data(args)
+    holdout = _holdout(data)
     fit = data.train & ~holdout
     print(f"{data.n_labelled} crystals with structure labels; probes fit on {fit.sum()} training crystals, "
           f"stop on {holdout.sum()} (training-component holdout), scored on {data.val.sum()} validation", flush=True)
@@ -225,7 +237,7 @@ def cmd_probe(args: argparse.Namespace) -> None:
     feature_sets["encoder+metadata"] = np.concatenate([feature_sets["encoder"], feature_sets["metadata"]], axis=1)
     for spec in args.combine or []:
         name, parts = spec.split("=", 1)
-        feature_sets[name] = np.concatenate([feature_sets[q] for q in parts.split("+")], axis=1)
+        feature_sets[name] = _features(data, parts)
     rows = []
     for t, kind, tr in TARGETS:
         if args.targets and t not in args.targets:
@@ -350,6 +362,34 @@ def cmd_retrieval(args: argparse.Namespace) -> None:
     oracle = np.where(have[:, None], oracle, 0.0).astype(np.float32)
     o_unit = nn.functional.normalize(torch.from_numpy(_prep(oracle, data.train & have)).to(device), dim=1)
     neighbours["oracle: true SS + shape labels"] = search({"o": o_unit}, q_idx, db_idx[have[db_idx]], K)
+    for spec in args.combine or []:
+        name, parts = spec.split("=", 1)
+        neighbours[name] = search({q: units[q] for q in parts.split("+")}, q_idx, db_idx, K)
+    # The practical version of the oracle: MLP probes predict the same labels from map-derived features for the
+    # query, and the database (structures already in the PDB) is searched by its true labels.
+    if args.predicted_labels:
+        holdout = _holdout(data)
+        fit = data.train & ~holdout
+        mu, sd = oracle[data.train & have].mean(0), oracle[data.train & have].std(0)
+        true_z = torch.from_numpy(((oracle - mu) / sd).astype(np.float32)).to(device)
+        qt = torch.from_numpy(q_idx).to(device)
+        for spec in args.predicted_labels:
+            name, parts = spec.split("=", 1)
+            x = _features(data, parts)
+            pred = np.zeros_like(oracle)
+            for c, (t, tr) in enumerate(ORACLE_LABELS):
+                y, ok = data.target(t, "reg", tr)
+                yz = ((y - mu[c]) / sd[c]).astype(np.float32)
+                m = train_probe(x[fit & ok], yz[fit & ok], x[holdout & ok], yz[holdout & ok], "reg", 1, True, device)
+                with torch.no_grad():
+                    pred[:, c] = m(torch.from_numpy(x).to(device))[:, 0].cpu().numpy()
+                v = data.val & ok
+                r2 = 1 - ((pred[v, c] - yz[v]) ** 2).sum() / ((yz[v] - yz[v].mean()) ** 2).sum()
+                print(f"  {name}: {t} validation R2 {r2:.3f}", flush=True)
+            # Queries carry predicted labels, database rows their true ones; search() indexes one tensor.
+            mixed = true_z.clone()
+            mixed[qt] = torch.from_numpy(pred.astype(np.float32)).to(device)[qt]
+            neighbours[name] = search({"p": nn.functional.normalize(mixed, dim=1)}, q_idx, db_idx[have[db_idx]], K)
     print(f"{len(q_idx)} validation queries against {len(db_idx)} training crystals", flush=True)
 
     lab = data.label_rows
@@ -424,6 +464,13 @@ def main() -> None:
             s.add_argument("--targets", nargs="+", help="Only these targets (default: all).")
             s.add_argument("--combine", action="append",
                            help="NAME=a+b: also probe the concatenation of feature sets a and b. Repeatable.")
+        else:
+            s.add_argument("--combine", action="append",
+                           help="NAME=a+b: also search by the mean cosine over spaces a and b. Repeatable.")
+            s.add_argument("--predicted-labels", action="append",
+                           help="NAME=a+b: predict the oracle's secondary-structure and shape labels from feature "
+                                "sets a+b (MLP probes fit on training) for each query, and search the training "
+                                "crystals by their true labels. Repeatable.")
         s.add_argument("--explorer-dir", required=True, help="Output of embedding_explorer.py build.")
         s.add_argument("--labels", required=True, help="structure_labels.py output (with its .chains.npz).")
         s.add_argument("--crystals", required=True, help="results.tsv")
